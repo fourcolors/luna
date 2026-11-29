@@ -720,6 +720,8 @@ describe("delivery — final-only", () => {
     expect(reassembled).toContain("one")
     expect(reassembled).toContain("twelve")
   })
+
+
 })
 
 /* -------------------------------------------------------------------------- */
@@ -890,6 +892,54 @@ describe("delivery — stream-edit", () => {
     const lastDelivery = fakeCtx.deliveries[fakeCtx.deliveries.length - 1]
     expect(lastDelivery?.opts.isFinal).toBe(true)
     expect(lastDelivery?.content).toBe("Hello world")
+  })
+
+  it("delivers every assistant message of a multi-message turn, not just the last", async () => {
+    // A multi-step agentic turn is N assistant messages: text, tool call,
+    // more text. chat-service resets its in-flight text after each
+    // assistant message, so the second message's deltas restart from ""
+    // (cumulative per message, not per turn). The stream-edit path
+    // overwrote currentDeltaText on every delta and ignored
+    // assistant-done, so turn-complete delivered only the LAST message's
+    // text and the earlier messages never reached the user. Regression
+    // test: both messages must appear in the final delivery.
+    const { service: chatService, threads } = makeStubChatService(new Map())
+    const fakeCtx = makeFakeAdapterClean("se-multi", "stream-edit", 4096)
+
+    await Effect.runPromise(
+      Effect.provide(
+        Effect.gen(function* () {
+          const svc = yield* ChannelService
+          yield* svc.registerAdapter(fakeCtx.adapter)
+
+          const msg = makeMessage({ platformMessageId: "se-multi-pm-1" })
+          yield* svc.handleMessage(msg)
+          yield* Effect.sleep("50 millis")
+
+          const threadId = [...threads.keys()][0]
+          if (threadId === undefined) throw new Error("no thread")
+          const pub = threads.get(threadId)
+          if (pub === undefined) throw new Error("no pubsub")
+
+          // Message 1 streams (cumulative within message 1), then done.
+          yield* PubSub.publish(pub, makeAssistantDeltaFrame(threadId, "First answer part."))
+          yield* Effect.sleep("10 millis")
+          yield* PubSub.publish(pub, makeAssistantDoneFrame(threadId, "First answer part.", 1))
+          yield* Effect.sleep("10 millis")
+          // Message 2: deltas restart from "" — the real wire shape.
+          yield* PubSub.publish(pub, makeAssistantDeltaFrame(threadId, "Second answer part."))
+          yield* Effect.sleep("10 millis")
+          yield* PubSub.publish(pub, makeAssistantDoneFrame(threadId, "Second answer part.", 2))
+          yield* PubSub.publish(pub, makeTurnCompleteFrame(threadId))
+          yield* Effect.sleep("200 millis")
+        }),
+        baseLayer(chatService as unknown as ReturnType<typeof makeStubChatService>["service"]),
+      ) as Effect.Effect<void, never>,
+    )
+
+    const lastDelivery = fakeCtx.deliveries[fakeCtx.deliveries.length - 1]
+    expect(lastDelivery?.opts.isFinal).toBe(true)
+    expect(lastDelivery?.content).toBe("First answer part.\n\nSecond answer part.")
   })
 
   it("an empty-text turn sends no placeholder (no stranded '…' message)", async () => {
