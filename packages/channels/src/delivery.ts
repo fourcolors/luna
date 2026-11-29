@@ -910,6 +910,13 @@ export const subscribeAndDeliver = (
                 // must be dropped here too, or the next turn keeps
                 // replying against the failed turn's message.
                 yield* Ref.set(turnTarget, null)
+                // Same for the turn buffer: a failed final-only turn
+                // leaves its partial text buffered, and the next turn's
+                // assistant-done would append to it — delivering the
+                // failed turn's stale text prepended to the fresh answer.
+                // (Stream-edit accumulates into the buffer too, so this
+                // reset is unconditional, not capability-gated.)
+                yield* Ref.set(turnBuffer, "")
                 break
               }
 
