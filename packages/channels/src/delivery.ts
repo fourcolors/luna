@@ -924,7 +924,11 @@ export const subscribeAndDeliver = (
                   yield* cancelPendingEdit
                   // Partial text is the finished messages (turnBuffer)
                   // plus the message still streaming (currentDeltaText).
-                  const done = yield* Ref.get(turnBuffer)
+                  // Drain the buffer as we read it: the turn is over, and
+                  // the next turn's assistant-done appends to turnBuffer —
+                  // leaving the stopped answer buffered would prepend it
+                  // to the next turn's reply.
+                  const done = yield* Ref.getAndSet(turnBuffer, "")
                   const streaming = yield* Ref.get(currentDeltaText)
                   const partial =
                     done.length > 0 && streaming.length > 0
