@@ -2641,6 +2641,9 @@ describe("tap-to-stop inline button (callback_query)", () => {
       warn.mockRestore()
       expect(stopFailures).toHaveLength(1)
       expect(stopFailures[0]?.[0]).toContain("chat=111")
+      // The cause is the point of the log: a warning that names the chat but
+      // omits the defect would leave the failure undiagnosable.
+      expect(stopFailures[0]?.[0]).toContain("boom")
     }
   })
 })
