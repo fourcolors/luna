@@ -2201,6 +2201,16 @@ describe("delivery — fence repair budget", () => {
   /* adapter at 1900 so repair overhead can never cross the platform limit.   */
   /* Fast path worst case 1900 + 4 = 1904 <= 2000; split-path chunks are      */
   /* bounded by maxLen = 1900 <= 2000.                                        */
+  /*                                                                          */
+  /* CORRECTION (2026-12-01, fix/channels-fence-repair-all-split-sites): the  */
+  /* headroom posture only holds where the adapter budget sits BELOW the      */
+  /* platform limit. Telegram budgets at its 4096 platform limit, so the     */
+  /* same +4 repair is a rejected edit and a total loss there — and types.ts  */
+  /* promises maxMessageLength is a hard limit enforced by delivery.ts. The   */
+  /* fast path now reserves like the split path (chunkLimit is always         */
+  /* fenceRepairChunkLimit), so the 1900-char answer below arrives as two     */
+  /* in-budget messages; the headroom tests still pin the platform-limit      */
+  /* safety, now via the reserve rather than the Discord-only headroom.       */
   /* ------------------------------------------------------------------------ */
 
   // The Discord adapter's chunking budget (DISCORD_MAX_MESSAGE_LENGTH in
@@ -2231,7 +2241,7 @@ describe("delivery — fence repair budget", () => {
     }
   })
 
-  it("keeps the residual fast-path window safe: exactly 1900 chars in an open fence repairs to 1904 in one chunk", async () => {
+  it("reserves the fast path too: exactly 1900 chars in an open fence splits instead of overflowing the adapter budget", async () => {
     const head = "Here is the fix:\n```typescript\n"
     const TEXT = head + "x".repeat(DISCORD_BUDGET - head.length)
     expect(TEXT.length).toBe(DISCORD_BUDGET)
@@ -2239,11 +2249,19 @@ describe("delivery — fence repair budget", () => {
 
     const finals = await deliverFinalChunks(TEXT, DISCORD_BUDGET, "headroom-fastpath-1900")
 
-    // length <= budget takes the single-chunk fast path...
-    expect(finals.length).toBe(1)
-    // ...where repair appends the bare closer ("\n```"): the +4 worst case.
-    expect(finals[0]?.content.length).toBe(DISCORD_BUDGET + 4)
-    expect(finals[0]?.content.length).toBeLessThanOrEqual(DISCORD_PLATFORM_LIMIT)
+    // The reserve now applies to the single-chunk case as well: the old
+    // test pinned one 1904-char chunk (safe only because Discord budgets
+    // 100 below its platform limit), but Telegram budgets AT its 4096
+    // platform limit, where a +4 repair is a rejected edit and a total
+    // loss. types.ts promises the adapter budget is a hard limit, so the
+    // answer arrives as a few in-budget messages instead.
+    expect(finals.length).toBeGreaterThan(1)
+    expect(finals.length).toBeLessThanOrEqual(4)
+    for (const d of finals) {
+      expect(d.content.length).toBeLessThanOrEqual(DISCORD_BUDGET)
+    }
+    expect(contentSurvivalGap(TEXT, finals.map((d) => d.content).join(""))).toBe(null)
+    expect(unbalancedFenceChunks(finals.map((d) => d.content))).toEqual([])
   })
 
   it("does not shatter a ~4000-char fenced answer under the 1900 budget", async () => {
@@ -2261,6 +2279,129 @@ describe("delivery — fence repair budget", () => {
     // collapse the budget: a ~4000-char answer stays a handful of messages.
     expect(finals.length).toBeGreaterThan(1)
     expect(finals.length).toBeLessThanOrEqual(4)
+  })
+
+  /* ------------------------------------------------------------------------ */
+  /* Fence repair gaps (2026-12-01): the single-chunk fast path reserves     */
+  /* nothing yet repair appends a closer, and three split sites never repair */
+  /* at all. types.ts promises maxMessageLength is a HARD limit enforced by  */
+  /* delivery.ts, and Telegram budgets at its 4096 platform limit, so a +4  */
+  /* repair there is a rejected edit and a total loss (chunk 0 fails, no     */
+  /* marker, the user gets nothing).                                          */
+  /* ------------------------------------------------------------------------ */
+
+  it("single-chunk fast path: a 40-char answer ending inside an open fence stays within maxMessageLength", async () => {
+    const MAX = 40
+    const TEXT = "```js\n" + "a".repeat(34)
+    // Preconditions: exactly at the budget, ending inside an OPEN fence.
+    expect(TEXT.length).toBe(MAX)
+    expect((TEXT.match(/```/g) ?? []).length % 2).toBe(1)
+
+    const finals = await deliverFinalChunks(TEXT, MAX, "fence-fastpath-40")
+
+    expect(finals.length).toBeGreaterThan(0)
+    // THE INVARIANT: no repaired chunk may exceed the adapter budget.
+    const overLimit = finals.map((d) => d.content.length).filter((n) => n > MAX)
+    expect(overLimit).toEqual([])
+    expect(contentSurvivalGap(TEXT, finals.map((d) => d.content).join(""))).toBe(null)
+    expect(unbalancedFenceChunks(finals.map((d) => d.content))).toEqual([])
+  })
+
+  /** Drive frames through a non-stream-edit adapter and return deliveries. */
+  const driveFrames = async (
+    capability: DeliveryCapability,
+    frames: (threadId: string) => ChatFrame[],
+    maxLen: number,
+    id: string,
+  ): Promise<DeliveredItem[]> => {
+    const { service: chatService, threads } = makeStubChatService(new Map())
+    const fakeCtx = makeFakeAdapterClean(id, capability, maxLen)
+
+    await Effect.runPromise(
+      Effect.provide(
+        Effect.gen(function* () {
+          const svc = yield* ChannelService
+          yield* svc.registerAdapter(fakeCtx.adapter)
+          yield* svc.handleMessage(makeMessage({ platformMessageId: `${id}-pm-1` }))
+          yield* Effect.sleep("50 millis")
+
+          const threadId = [...threads.keys()][0]
+          if (threadId === undefined) throw new Error("no thread")
+          const pub = threads.get(threadId)
+          if (pub === undefined) throw new Error("no pubsub")
+
+          for (const f of frames(threadId)) {
+            yield* PubSub.publish(pub, f)
+            yield* Effect.sleep("10 millis")
+          }
+          yield* Effect.sleep("150 millis")
+        }),
+        baseLayer(chatService as unknown as ReturnType<typeof makeStubChatService>["service"]),
+      ) as Effect.Effect<void, never>,
+    )
+
+    return fakeCtx.deliveries
+  }
+
+  // One fenced answer, split mid-block at MAX 40 by every bare split site.
+  const FENCED_SPLIT_TEXT =
+    "Here is the code:\n```js\n" + "a".repeat(60) + "\n```\nDone."
+
+  it("final-only turn-complete repairs fences across split chunks", async () => {
+    const MAX = 40
+    const deliveries = await driveFrames(
+      "final-only",
+      (threadId) => [
+        makeAssistantDoneFrame(threadId, FENCED_SPLIT_TEXT),
+        makeTurnCompleteFrame(threadId),
+      ],
+      MAX,
+      "fence-final-only",
+    )
+
+    expect(deliveries.length).toBeGreaterThan(1)
+    const contents = deliveries.map((d) => d.content)
+    const overLimit = contents.map((c) => c.length).filter((n) => n > MAX)
+    expect(overLimit).toEqual([])
+    expect(contentSurvivalGap(FENCED_SPLIT_TEXT, contents.join(""))).toBe(null)
+    expect(unbalancedFenceChunks(contents)).toEqual([])
+  })
+
+  it("discrete-chunks assistant-done repairs fences across split chunks", async () => {
+    const MAX = 40
+    const deliveries = await driveFrames(
+      "discrete-chunks",
+      (threadId) => [
+        makeAssistantDoneFrame(threadId, FENCED_SPLIT_TEXT),
+        makeTurnCompleteFrame(threadId),
+      ],
+      MAX,
+      "fence-discrete-chunks",
+    )
+
+    expect(deliveries.length).toBeGreaterThan(1)
+    const contents = deliveries.map((d) => d.content)
+    const overLimit = contents.map((c) => c.length).filter((n) => n > MAX)
+    expect(overLimit).toEqual([])
+    expect(contentSurvivalGap(FENCED_SPLIT_TEXT, contents.join(""))).toBe(null)
+    expect(unbalancedFenceChunks(contents)).toEqual([])
+  })
+
+  it("standalone assistant-done repairs fences across split chunks", async () => {
+    const MAX = 40
+    const deliveries = await driveFrames(
+      "discrete-chunks",
+      (threadId) => [makeAssistantDoneFrame(threadId, FENCED_SPLIT_TEXT, 1, { source: "job" })],
+      MAX,
+      "fence-standalone",
+    )
+
+    expect(deliveries.length).toBeGreaterThan(1)
+    const contents = deliveries.map((d) => d.content)
+    const overLimit = contents.map((c) => c.length).filter((n) => n > MAX)
+    expect(overLimit).toEqual([])
+    expect(contentSurvivalGap(FENCED_SPLIT_TEXT, contents.join(""))).toBe(null)
+    expect(unbalancedFenceChunks(contents)).toEqual([])
   })
 })
 
@@ -3316,10 +3457,11 @@ describe("Slice 1b+11 — stop-at-first-failure delivery loop", () => {
  */
 
 /**
- * The standalone branch chunks with plain splitToChunks at the adapter's
- * maxMessageLength (no fence-repair pass — the fence budget is a finalize-path
- * concern). SLICE_1B_TEXT is fence-free, so this is the same 6-chunk fixture;
- * the CONTROL below proves that calibration rather than assuming it.
+ * The standalone branch chunks with fenceRepairChunkLimit + repairSplitFences
+ * like the finalize path (2026-12-01: previously plain splitToChunks, no
+ * fence-repair pass). SLICE_1B_TEXT is fence-free, so the repair is a no-op
+ * here and this is the same 6-chunk fixture; the CONTROL below proves that
+ * calibration rather than assuming it.
  */
 const STANDALONE_CHUNKS = splitToChunks(SLICE_1B_TEXT, SLICE_1B_MAXLEN)
 
