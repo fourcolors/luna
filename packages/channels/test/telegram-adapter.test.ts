@@ -1381,6 +1381,56 @@ describe("reconnection: transient poll errors are retried", () => {
     expect(getUpdatesOffsets.length).toBeLessThanOrEqual(3)
     expect(getUpdatesOffsets.every((o) => o === 0)).toBe(true)
   }, 10_000)
+
+  it("a hung getUpdates times out client-side, so the retry schedule re-polls instead of pinning the loop", async () => {
+    // Pre-fix: the real transport has no client-side timeout and a hang is
+    // not an error, so Effect.retry never engages and the poll fiber pins in
+    // the first getUpdates forever — ALL inbound messages stop with zero
+    // visibility (the live repro: 1 getUpdates call in 1.5 s, 0 log lines).
+    // Post-fix: the 45 s ceiling (300 ms here via config) fires, the typed
+    // failure engages the 1 s backoff retry, and polling resumes.
+    const getUpdatesOffsets: number[] = []
+    const receivedMessages: ChannelMessage[] = []
+
+    // getUpdates never resolves; every other method uses the default fallback.
+    const { transport: baseTransport } = makeFakeTransport([])
+    const hangingTransport: TelegramHttpTransport = (method, params) =>
+      Effect.sync(() => {
+        if (method === "getUpdates") {
+          getUpdatesOffsets.push(params["offset"] as number)
+        }
+      }).pipe(
+        Effect.flatMap(() =>
+          method === "getUpdates" ? Effect.never : baseTransport(method, params),
+        ),
+      )
+
+    const adapter = makeTelegramAdapter({
+      id: "tg-hang",
+      httpTransport: hangingTransport,
+      getUpdatesTimeoutMs: 300,
+    })
+    adapter.setMessageHandler((msg) =>
+      Effect.sync(() => { receivedMessages.push(msg) }),
+    )
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(Effect.scoped(adapter.start()))
+        // First poll times out at ~300 ms; the retry schedule backs off 1 s,
+        // so a second poll fires at ~1.3 s. 2 s is enough to observe the
+        // retry and short enough that a pinned loop (1 call, pre-fix) cannot
+        // fake it.
+        yield* Effect.sleep("2000 millis")
+        yield* Fiber.interrupt(fiber)
+      }),
+    )
+
+    expect(receivedMessages).toHaveLength(0)
+    // THE INVARIANT: the loop re-polled after the hang instead of pinning.
+    expect(getUpdatesOffsets.length).toBeGreaterThanOrEqual(2)
+    expect(getUpdatesOffsets.every((o) => o === 0)).toBe(true)
+  }, 10_000)
 })
 
 /* -------------------------------------------------------------------------- */
