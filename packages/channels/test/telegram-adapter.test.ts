@@ -1391,6 +1391,11 @@ describe("reconnection: transient poll errors are retried", () => {
     // failure engages the 1 s backoff retry, and polling resumes.
     const getUpdatesOffsets: number[] = []
     const receivedMessages: ChannelMessage[] = []
+    // Set when the timeout interrupts the in-flight getUpdates effect. For
+    // the real transport that interruption aborts the underlying fetch (the
+    // signal is wired into fetch), so this is the observable half of the
+    // "no request leaks" claim — Effect.never alone cannot show it.
+    let timedOutPollInterrupted = false
 
     // getUpdates never resolves; every other method uses the default fallback.
     const { transport: baseTransport } = makeFakeTransport([])
@@ -1401,7 +1406,15 @@ describe("reconnection: transient poll errors are retried", () => {
         }
       }).pipe(
         Effect.flatMap(() =>
-          method === "getUpdates" ? Effect.never : baseTransport(method, params),
+          method === "getUpdates"
+            ? Effect.never.pipe(
+                Effect.onInterrupt(() =>
+                  Effect.sync(() => {
+                    timedOutPollInterrupted = true
+                  }),
+                ),
+              )
+            : baseTransport(method, params),
         ),
       )
 
@@ -1428,8 +1441,15 @@ describe("reconnection: transient poll errors are retried", () => {
 
     expect(receivedMessages).toHaveLength(0)
     // THE INVARIANT: the loop re-polled after the hang instead of pinning.
-    expect(getUpdatesOffsets.length).toBeGreaterThanOrEqual(2)
+    // Exactly 2, not >= 2: the 1 s backoff puts poll 2 at ~1.3 s and the
+    // next backoff (2 s) puts poll 3 at ~3.6 s, outside the 2 s window — so
+    // this also pins the backoff itself. Immediate retries after each
+    // timeout would fire ~6 polls in 2 s and fail here.
+    expect(getUpdatesOffsets.length).toBe(2)
     expect(getUpdatesOffsets.every((o) => o === 0)).toBe(true)
+    // The timeout must interrupt the in-flight poll, not just race past it:
+    // for the real transport that interruption aborts the fetch.
+    expect(timedOutPollInterrupted).toBe(true)
   }, 10_000)
 })
 
