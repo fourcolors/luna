@@ -2613,6 +2613,39 @@ describe("tap-to-stop inline button (callback_query)", () => {
     // it was dispatched OUTSIDE dispatchChained, not queued behind it.
     expect(order[0]).toBe("stop")
   })
+
+  it("logs a handler defect on the stop dispatch instead of swallowing it silently", async () => {
+    // The stop dispatch is the only Effect.runFork(messageHandler(...)) site
+    // with no catchCause: a defect (e.g. a sqlite throw in dedup or the
+    // session store) vanishes — the tap was already answered, so it looks
+    // accepted while the turn keeps running and nothing is logged anywhere.
+    const stopCb = makeStopCallback({ updateId: 11400, fromId: 999, chatId: 111, messageId: 42 })
+    const { transport } = makeFakeTransport([{ ok: true, result: [stopCb] }])
+    const adapter = makeTelegramAdapter({ id: "tg-stop-defect", httpTransport: transport })
+    adapter.setMessageHandler(() => Effect.die(new Error("boom")))
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(Effect.scoped(adapter.start()))
+          yield* Effect.sleep("100 millis")
+          yield* Fiber.interrupt(fiber)
+        }),
+      )
+    } finally {
+      // Read the calls BEFORE mockRestore: restoring also resets history.
+      const stopFailures = warn.mock.calls.filter(([first]) =>
+        typeof first === "string" && first.includes("stop dispatch failed"),
+      )
+      warn.mockRestore()
+      expect(stopFailures).toHaveLength(1)
+      expect(stopFailures[0]?.[0]).toContain("chat=111")
+      // The cause is the point of the log: a warning that names the chat but
+      // omits the defect would leave the failure undiagnosable.
+      expect(stopFailures[0]?.[0]).toContain("boom")
+    }
+  })
 })
 
 /* -------------------------------------------------------------------------- */

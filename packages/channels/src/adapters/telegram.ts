@@ -1307,7 +1307,27 @@ export const makeTelegramAdapter = (config: TelegramAdapterConfig): ChannelAdapt
                       ...(cbForumTopicId !== undefined ? { messageThreadId: cbForumTopicId } : {}),
                     },
                   }
-                  Effect.runFork(messageHandler(stopMsg))
+                  // Same containment as dispatchChained: a defect in the
+                  // stop handler (e.g. a sqlite throw in dedup or the
+                  // session store) must be logged, not swallowed — the tap
+                  // was already answered, so a silent failure looks
+                  // accepted while the turn keeps running.
+                  Effect.runFork(
+                    messageHandler(stopMsg).pipe(
+                      Effect.catchCause((cause) =>
+                        Effect.sync(() => {
+                          try {
+                            console.warn(
+                              `[luna/channels] telegram: stop dispatch failed for chat=${cbChatId}: ` +
+                                Cause.pretty(cause),
+                            )
+                          } catch {
+                            // logging must never fail anything
+                          }
+                        }),
+                      ),
+                    ),
+                  )
                 }
               }
               return
