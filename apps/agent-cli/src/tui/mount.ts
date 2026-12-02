@@ -234,6 +234,21 @@ export const mountTui = async (argv: readonly string[]): Promise<TuiMountResult>
       })
       return
     }
+    if (frame.threadId !== session.threadId) {
+      client.send({
+        type: "local-shell-result",
+        requestId: frame.requestId,
+        threadId: frame.threadId,
+        clientId: localShell.clientId,
+        approved: false,
+        exitCode: null,
+        stdout: "",
+        stderr: "local shell unavailable for thread",
+        durationMs: 0,
+        timedOut: false,
+      })
+      return
+    }
     const cwdDenial = dangerousLocalShellCwdDenial(frame.cwd, cfg.dangerouslyAutoApproveLocalShell, cfg.dangerousLocalShellRoot)
     if (cwdDenial !== null) {
       client.send({
