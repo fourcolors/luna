@@ -691,9 +691,19 @@ export const subscribeAndDeliver = (
     })
 
     const renderCurrentEdit = Effect.gen(function* () {
+      // Live text is the finished messages (turnBuffer, accumulated on
+      // assistant-done) plus the message still streaming
+      // (currentDeltaText). assistant-done moves the just-finished
+      // message into turnBuffer and clears currentDeltaText, so the two
+      // never double-count.
+      const done = yield* Ref.get(turnBuffer)
       const current = yield* Ref.get(currentDeltaText)
+      const text =
+        done.length > 0 && current.length > 0
+          ? `${done}\n\n${current}`
+          : `${done}${current}`
       const status = yield* Ref.get(currentStatusLine)
-      return buildStreamEditText(current, status, maxLen)
+      return buildStreamEditText(text, status, maxLen)
     })
 
     const deliverStreamEdit = (
@@ -844,8 +854,26 @@ export const subscribeAndDeliver = (
                   const target = yield* resolveTarget
                   const chunks = splitToChunks(text, maxLen)
                   yield* deliverFinalChunks(adapter, target, chunks)
+                } else if (capability === "stream-edit") {
+                  // The turn's text is cumulative PER MESSAGE, not per
+                  // turn: chat-service resets its in-flight text after
+                  // each assistant message, so the next message's deltas
+                  // restart from "" and overwrite currentDeltaText.
+                  // Without this, turn-complete would deliver only the
+                  // LAST message's text and silently drop the earlier
+                  // ones. Accumulate each finished message here (the
+                  // projected message text is authoritative) and let
+                  // renderCurrentEdit / turn-complete read the combined
+                  // text; clearing currentDeltaText keeps the live view
+                  // from double-counting it. Tool-only messages carry no
+                  // text and leave both refs untouched.
+                  if (text.length > 0) {
+                    yield* Ref.update(turnBuffer, (prev) =>
+                      prev.length > 0 ? prev + "\n\n" + text : text,
+                    )
+                    yield* Ref.set(currentDeltaText, "")
+                  }
                 }
-                // stream-edit: live turns wait for turn-complete (unchanged)
                 break
               }
 
@@ -894,7 +922,18 @@ export const subscribeAndDeliver = (
                       ? "⏹ Stopped."
                       : "⚠ Something went wrong. Please try again."
                   yield* cancelPendingEdit
-                  const partial = yield* Ref.get(currentDeltaText)
+                  // Partial text is the finished messages (turnBuffer)
+                  // plus the message still streaming (currentDeltaText).
+                  // Drain the buffer as we read it: the turn is over, and
+                  // the next turn's assistant-done appends to turnBuffer —
+                  // leaving the stopped answer buffered would prepend it
+                  // to the next turn's reply.
+                  const done = yield* Ref.getAndSet(turnBuffer, "")
+                  const streaming = yield* Ref.get(currentDeltaText)
+                  const partial =
+                    done.length > 0 && streaming.length > 0
+                      ? `${done}\n\n${streaming}`
+                      : `${done}${streaming}`
                   const errText = partial.length > 0 ? `${partial}\n\n${notice}` : notice
                   const target = yield* resolveTarget
                   yield* deliverStreamEdit(errText.slice(0, maxLen), true, target)
@@ -923,7 +962,15 @@ export const subscribeAndDeliver = (
                   // Final content: the collapsed step summary (Moon's
                   // "Worked for N steps" pill, as an expandable quote) above
                   // the complete turn text. Text-only turns get no summary.
-                  const finalText = yield* Ref.get(currentDeltaText)
+                  // The complete text is the finished messages (turnBuffer,
+                  // accumulated on assistant-done) plus the message still
+                  // streaming (currentDeltaText); either may be empty.
+                  const done = yield* Ref.get(turnBuffer)
+                  const streaming = yield* Ref.get(currentDeltaText)
+                  const finalText =
+                    done.length > 0 && streaming.length > 0
+                      ? `${done}\n\n${streaming}`
+                      : `${done}${streaming}`
                   const steps = yield* Ref.get(toolSteps)
                   const summary = buildTurnSummary(steps)
                   const finalContent =
@@ -957,6 +1004,7 @@ export const subscribeAndDeliver = (
                   }
                   yield* Ref.set(editStarted, false)
                   yield* Ref.set(currentDeltaText, "")
+                  yield* Ref.set(turnBuffer, "")
                   yield* Ref.set(lastEditedText, "")
                   yield* Ref.set(currentStatusLine, "")
                   // Reset tool tracking state for the next turn.
