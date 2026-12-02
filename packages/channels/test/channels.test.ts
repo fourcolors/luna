@@ -945,6 +945,119 @@ describe("delivery — stream-edit", () => {
     expect(lastDelivery?.content).toBe("Hello world")
   })
 
+  it("delivers every assistant message of a multi-message turn, not just the last", async () => {
+    // A multi-step agentic turn is N assistant messages: text, tool call,
+    // more text. chat-service resets its in-flight text after each
+    // assistant message, so the second message's deltas restart from ""
+    // (cumulative per message, not per turn). The stream-edit path
+    // overwrote currentDeltaText on every delta and ignored
+    // assistant-done, so turn-complete delivered only the LAST message's
+    // text and the earlier messages never reached the user. Regression
+    // test: both messages must appear in the final delivery.
+    const { service: chatService, threads } = makeStubChatService(new Map())
+    const fakeCtx = makeFakeAdapterClean("se-multi", "stream-edit", 4096)
+
+    await Effect.runPromise(
+      Effect.provide(
+        Effect.gen(function* () {
+          const svc = yield* ChannelService
+          yield* svc.registerAdapter(fakeCtx.adapter)
+
+          const msg = makeMessage({ platformMessageId: "se-multi-pm-1" })
+          yield* svc.handleMessage(msg)
+          yield* Effect.sleep("50 millis")
+
+          const threadId = [...threads.keys()][0]
+          if (threadId === undefined) throw new Error("no thread")
+          const pub = threads.get(threadId)
+          if (pub === undefined) throw new Error("no pubsub")
+
+          // Message 1 streams (cumulative within message 1), then done.
+          yield* PubSub.publish(pub, makeAssistantDeltaFrame(threadId, "First answer part."))
+          yield* Effect.sleep("10 millis")
+          yield* PubSub.publish(pub, makeAssistantDoneFrame(threadId, "First answer part.", 1))
+          yield* Effect.sleep("10 millis")
+          // Message 2: deltas restart from "" — the real wire shape.
+          yield* PubSub.publish(pub, makeAssistantDeltaFrame(threadId, "Second answer part."))
+          // Longer than the stream-edit throttle: the live edit for the
+          // still-streaming second message must have landed by now, and
+          // it must show the finished first message plus the streaming
+          // second one — not just the second one.
+          yield* Effect.sleep("1800 millis")
+          yield* PubSub.publish(pub, makeAssistantDoneFrame(threadId, "Second answer part.", 2))
+          yield* PubSub.publish(pub, makeTurnCompleteFrame(threadId))
+          yield* Effect.sleep("200 millis")
+        }),
+        baseLayer(chatService as unknown as ReturnType<typeof makeStubChatService>["service"]),
+      ) as Effect.Effect<void, never>,
+    )
+
+    const liveEdit = fakeCtx.deliveries.find(
+      (d) => d.opts.isPartial && d.content === "First answer part.\n\nSecond answer part.",
+    )
+    expect(liveEdit).toBeDefined()
+    const lastDelivery = fakeCtx.deliveries[fakeCtx.deliveries.length - 1]
+    expect(lastDelivery?.opts.isFinal).toBe(true)
+    expect(lastDelivery?.content).toBe("First answer part.\n\nSecond answer part.")
+  })
+
+  it("a stopped stream-edit turn does not leak its finished text into the next turn", async () => {
+    // Stopping a turn after an assistant message finished left that
+    // message in turnBuffer: the error path read it for the stopped
+    // reply but never cleared it, so the next turn's assistant-done
+    // appended to it and turn-complete delivered the stopped answer
+    // prepended to the fresh one. Regression test: the next turn
+    // delivers only its own text.
+    const { service: chatService, threads } = makeStubChatService(new Map())
+    const fakeCtx = makeFakeAdapterClean("se-stop-leak", "stream-edit", 4096)
+
+    await Effect.runPromise(
+      Effect.provide(
+        Effect.gen(function* () {
+          const svc = yield* ChannelService
+          yield* svc.registerAdapter(fakeCtx.adapter)
+
+          const msg = makeMessage({ platformMessageId: "se-stop-leak-pm-1", channelId: "dm-1", threadingKey: "user-42" })
+          yield* svc.handleMessage(msg)
+          yield* Effect.sleep("50 millis")
+
+          const threadId = [...threads.keys()][0]
+          if (threadId === undefined) throw new Error("no thread")
+          const pub = threads.get(threadId)
+          if (pub === undefined) throw new Error("no pubsub")
+
+          // Turn 1: message 1 finishes, message 2 is streaming, then
+          // the user stops the turn (assistant-error, kind "interrupted").
+          yield* PubSub.publish(pub, makeAssistantDeltaFrame(threadId, "First answer part."))
+          yield* Effect.sleep("10 millis")
+          yield* PubSub.publish(pub, makeAssistantDoneFrame(threadId, "First answer part.", 1))
+          yield* Effect.sleep("10 millis")
+          yield* PubSub.publish(pub, makeAssistantDeltaFrame(threadId, "Second answer part."))
+          yield* Effect.sleep("10 millis")
+          yield* PubSub.publish(pub, {
+            type: "assistant-error",
+            threadId,
+            turnId: "turn-1",
+            error: { kind: "interrupted" as const, message: "user interrupted" },
+          } satisfies ChatFrame)
+          yield* Effect.sleep("100 millis")
+
+          // Turn 2: a fresh inbound message on the same thread.
+          const msg2 = makeMessage({ platformMessageId: "se-stop-leak-pm-2", channelId: "dm-1", threadingKey: "user-42" })
+          yield* svc.handleMessage(msg2)
+          yield* Effect.sleep("50 millis")
+          yield* PubSub.publish(pub, makeAssistantDoneFrame(threadId, "Fresh answer", 2))
+          yield* PubSub.publish(pub, makeTurnCompleteFrame(threadId))
+          yield* Effect.sleep("200 millis")
+        }),
+        baseLayer(chatService as unknown as ReturnType<typeof makeStubChatService>["service"]),
+      ) as Effect.Effect<void, never>,
+    )
+
+    const lastDelivery = fakeCtx.deliveries[fakeCtx.deliveries.length - 1]
+    expect(lastDelivery?.opts.isFinal).toBe(true)
+    expect(lastDelivery?.content).toBe("Fresh answer")
+  })
 
   it("an empty-text turn sends no placeholder (no stranded '…' message)", async () => {
     // Anthropic emits empty text deltas (text_delta {text: ""}); the SDK
