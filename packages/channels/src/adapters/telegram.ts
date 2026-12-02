@@ -868,6 +868,14 @@ export interface TelegramAdapterConfig {
    * present the gate is fail-closed for everyone else.
    */
   readonly allowedIds?: Iterable<string>
+  /**
+   * Override the client-side ceiling on one getUpdates call, in milliseconds.
+   * Defaults to 45_000 (see GET_UPDATES_TIMEOUT_MS). The long-poll itself is
+   * 20 s server-side; the ceiling only fires when the transport hangs past
+   * it, so the poll loop's retry/backoff engages instead of pinning the
+   * fiber forever. Tests set a small value to observe the timeout quickly.
+   */
+  readonly getUpdatesTimeoutMs?: number
 }
 
 /* -------------------------------------------------------------------------- */
@@ -876,6 +884,18 @@ export interface TelegramAdapterConfig {
 
 /** getUpdates long-poll timeout in seconds. Telegram max is 50; we use 20. */
 const POLL_TIMEOUT_SECONDS = 20
+
+/**
+ * Client-side ceiling on one getUpdates call. The real transport has no
+ * timeout of its own (undici defaults run to minutes) and a hang is not an
+ * error, so without this the poll fiber pins, Effect.retry never engages,
+ * and ALL inbound Telegram messages stop with zero visibility until process
+ * restart. 45 s sits above the 20 s long-poll with headroom for network
+ * time; on timeout pollOnce surfaces the same typed non-ok failure the
+ * retry schedule already handles. Mirrors the getFile timeoutOrElse guards
+ * in fetchTelegramAttachment.
+ */
+const GET_UPDATES_TIMEOUT_MS = 45_000
 
 /** Retry schedule for the poll loop: exponential from 1 s, capped at 30 s. */
 const pollRetrySchedule = Schedule.min([
@@ -926,6 +946,11 @@ export const makeTelegramAdapter = (config: TelegramAdapterConfig): ChannelAdapt
   // sender-OR-chat union rationale and the positive/negative id convention.
   const allowedIds: ReadonlySet<string> | null =
     config.allowedIds !== undefined ? new Set(config.allowedIds) : null
+
+  // Client-side ceiling on one getUpdates call (default 45 s; override for
+  // tests). Must stay above the 20 s long-poll or every poll times out.
+  const getUpdatesTimeoutMs =
+    config.getUpdatesTimeoutMs ?? GET_UPDATES_TIMEOUT_MS
   // Shared by isInboundAllowed (messages) and the callback-query handler
   // (button taps) — the SAME allowlist gate, not a parallel copy, so a tap
   // is never trusted on any weaker basis than a typed message would be.
@@ -1516,7 +1541,21 @@ export const makeTelegramAdapter = (config: TelegramAdapterConfig): ChannelAdapt
           offset: currentOffset,
           timeout: POLL_TIMEOUT_SECONDS,
           allowed_updates: ["message", "callback_query"],
-        })
+        }).pipe(
+          // Client-side ceiling (see GET_UPDATES_TIMEOUT_MS): the real
+          // transport never times out on its own, and a hang is not a
+          // failure, so without this the fiber pins, the retry schedule
+          // never engages, and inbound messages stop silently. On timeout
+          // surface a synthetic non-ok result so the existing typed-failure
+          // path below (log + retry with backoff) handles it uniformly.
+          // Interrupting the race aborts the underlying fetch: the real
+          // transport wires the signal into fetch, so no request leaks.
+          Effect.timeoutOrElse({
+            duration: `${getUpdatesTimeoutMs} millis`,
+            orElse: () =>
+              Effect.succeed<TelegramApiResult>({ ok: false, description: "getUpdates timed out" }),
+          }),
+        )
 
         if (!result.ok) {
           // Non-ok result: surface as an error so the retry schedule kicks in.
