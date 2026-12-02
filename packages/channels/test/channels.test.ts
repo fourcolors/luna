@@ -258,6 +258,13 @@ const makeAssistantDeltaFrame = (threadId: string, text: string): ChatFrame => (
   text,
 })
 
+const makeAssistantErrorFrame = (threadId: string): ChatFrame => ({
+  type: "assistant-error",
+  threadId,
+  turnId: "turn-1",
+  error: { kind: "sdk", message: "boom" },
+})
+
 const makeMessage = (
   overrides: Partial<ChannelMessage> = {},
 ): ChannelMessage => ({
@@ -721,7 +728,51 @@ describe("delivery — final-only", () => {
     expect(reassembled).toContain("twelve")
   })
 
+  it("does not leak a failed turn's buffered text into the next turn", async () => {
+    // A final-only turn that fails after an assistant-done ends with
+    // assistant-error and no turn-complete. The buffer was only reset on
+    // turn-complete, so the failed turn's partial text survived and the
+    // next turn's answer was delivered with it prepended. Regression
+    // test: the next turn delivers only its own text.
+    const { service: chatService, threads } = makeStubChatService(new Map())
+    const fakeCtx = makeFakeAdapterClean("final-leak", "final-only", 4096)
 
+    await Effect.runPromise(
+      Effect.provide(
+        Effect.gen(function* () {
+          const svc = yield* ChannelService
+          yield* svc.registerAdapter(fakeCtx.adapter)
+
+          const msg = makeMessage({ platformMessageId: "final-leak-pm-1", channelId: "dm-1", threadingKey: "user-42" })
+          yield* svc.handleMessage(msg)
+          yield* Effect.sleep("50 millis")
+
+          const threadId = [...threads.keys()][0]
+          if (threadId === undefined) throw new Error("no thread")
+          const pub = threads.get(threadId)
+          if (pub === undefined) throw new Error("no pubsub")
+
+          // Turn 1: partial answer buffered, then the turn fails (no turn-complete).
+          yield* PubSub.publish(pub, makeAssistantDoneFrame(threadId, "Stale partial from failed turn", 1))
+          yield* Effect.sleep("10 millis")
+          yield* PubSub.publish(pub, makeAssistantErrorFrame(threadId))
+          yield* Effect.sleep("50 millis")
+
+          // Turn 2: a fresh inbound message on the same thread.
+          const msg2 = makeMessage({ platformMessageId: "final-leak-pm-2", channelId: "dm-1", threadingKey: "user-42" })
+          yield* svc.handleMessage(msg2)
+          yield* Effect.sleep("50 millis")
+          yield* PubSub.publish(pub, makeAssistantDoneFrame(threadId, "Fresh answer", 2))
+          yield* PubSub.publish(pub, makeTurnCompleteFrame(threadId))
+          yield* Effect.sleep("300 millis")
+        }),
+        baseLayer(chatService as unknown as ReturnType<typeof makeStubChatService>["service"]),
+      ) as Effect.Effect<void, never>,
+    )
+
+    const lastDelivery = fakeCtx.deliveries[fakeCtx.deliveries.length - 1]
+    expect(lastDelivery?.content).toBe("Fresh answer")
+  })
 })
 
 /* -------------------------------------------------------------------------- */
