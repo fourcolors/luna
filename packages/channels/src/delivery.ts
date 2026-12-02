@@ -837,7 +837,13 @@ export const subscribeAndDeliver = (
                     // touching the turn cache: they are not part of a turn
                     // and must not pin the next turn's snapshot.
                     const target = yield* Ref.get(targetRef)
-                    const chunks = splitToChunks(text, maxLen)
+                    // Fence-repaired like every other split site: a long job
+                    // result split mid-block must parse as complete markdown
+                    // per message, within the adapter budget (see
+                    // fenceRepairChunkLimit for the bound's proof).
+                    const chunks = repairSplitFences(
+                      splitToChunks(text, fenceRepairChunkLimit(text, maxLen)),
+                    )
                     yield* deliverFinalChunks(adapter, target, chunks, true)
                   }
                   break
@@ -851,8 +857,13 @@ export const subscribeAndDeliver = (
                   // Fires once per assistant-done, so stop-at-first is
                   // per-MESSAGE here. Worst case a marker is followed by more
                   // content later, which is strictly better than a hole.
+                  // Fence-repaired like the stream-edit finalize path: a
+                  // message split mid-block must parse as complete markdown
+                  // on its own, within the adapter budget.
                   const target = yield* resolveTarget
-                  const chunks = splitToChunks(text, maxLen)
+                  const chunks = repairSplitFences(
+                    splitToChunks(text, fenceRepairChunkLimit(text, maxLen)),
+                  )
                   yield* deliverFinalChunks(adapter, target, chunks)
                 } else if (capability === "stream-edit") {
                   // The turn's text is cumulative PER MESSAGE, not per
@@ -993,19 +1004,19 @@ export const subscribeAndDeliver = (
                     // chunks arrive as fresh messages (fence-repaired so
                     // split code blocks stay valid markdown per message).
                     //
-                    // Multi-chunk splits reserve exactly what fence repair
-                    // can add to one chunk for THIS text — the reopen line
-                    // (which carries the block's info string) plus the bare
-                    // closer. It is DERIVED per content, not a constant: a
-                    // bare ``` block needs 8, a ```typescript title=… block
-                    // needs far more, and reserving a constant big enough
-                    // for the latter would shatter short answers into tiny
-                    // messages. Fence-free text reserves 0. See
-                    // fenceRepairChunkLimit for the bound's proof.
-                    const chunkLimit =
-                      finalContent.length <= maxLen
-                        ? maxLen
-                        : fenceRepairChunkLimit(finalContent, maxLen)
+                    // The fence reserve applies to EVERY finalize, including
+                    // the single-chunk case: repairSplitFences still appends
+                    // a bare closer ("\n" + marker) when the content ends
+                    // inside an open fence, so a chunk sized at exactly
+                    // maxLen overflows by up to the reserve. Discord absorbs
+                    // that (its 1900 budget sits 100 below the 2000 platform
+                    // limit), but Telegram budgets at its 4096 platform
+                    // limit — a +4 repair there is a rejected edit and a
+                    // total loss. types.ts promises maxMessageLength is a
+                    // hard limit enforced by delivery.ts, so the reserve is
+                    // unconditional; a short fenced answer may now arrive as
+                    // two in-budget messages instead of one over-budget one.
+                    const chunkLimit = fenceRepairChunkLimit(finalContent, maxLen)
                     const chunks = repairSplitFences(splitToChunks(finalContent, chunkLimit))
                     yield* deliverFinalChunks(adapter, target, chunks)
                   }
@@ -1019,7 +1030,10 @@ export const subscribeAndDeliver = (
                 } else if (capability === "final-only") {
                   const buffered = yield* Ref.get(turnBuffer)
                   if (buffered.length > 0) {
-                    const chunks = splitToChunks(buffered, maxLen)
+                    // Fence-repaired like the stream-edit finalize path.
+                    const chunks = repairSplitFences(
+                      splitToChunks(buffered, fenceRepairChunkLimit(buffered, maxLen)),
+                    )
                     yield* deliverFinalChunks(adapter, target, chunks)
                   }
                   yield* Ref.set(turnBuffer, "")
