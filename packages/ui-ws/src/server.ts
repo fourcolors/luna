@@ -2292,6 +2292,46 @@ export const startUIWebSocketServer = (
                       })
                       return
                     }
+                    // Malformed-frame guard: capability fields are
+                    // attacker-controlled JSON (parsed with a bare cast, no
+                    // schema validation). The bridge stores the frame
+                    // verbatim, so a non-string label reaches
+                    // dedupeByLabel's localeCompare sort and throws,
+                    // breaking listTargets() — and with it
+                    // local_shell_list_roots, local_shell_run's resolve, and
+                    // the smart-bar git-cwd lookup — for every thread until
+                    // the bad registration goes away (two clients attached
+                    // is enough: a one-element sort never calls the
+                    // comparator). A truthy non-boolean fullAccess (e.g. the
+                    // string "false") would likewise read as full access.
+                    // Reject junk before setCapability and before the
+                    // localShellClientIds bookkeeping below.
+                    if (
+                      typeof frame.clientId !== "string" ||
+                      frame.clientId.trim().length === 0 ||
+                      typeof frame.label !== "string" ||
+                      frame.label.trim().length === 0 ||
+                      typeof frame.platform !== "string" ||
+                      typeof frame.cwd !== "string" ||
+                      typeof frame.enabled !== "boolean" ||
+                      typeof frame.fullAccess !== "boolean" ||
+                      (frame.approvalMode !== "prompt" &&
+                        frame.approvalMode !== "auto") ||
+                      !Array.isArray(frame.roots) ||
+                      frame.roots.some((r) => typeof r !== "string")
+                    ) {
+                      send(ws, {
+                        type: "local-shell-status",
+                        clientId:
+                          typeof frame.clientId === "string"
+                            ? frame.clientId
+                            : "",
+                        enabled: false,
+                        accepted: false,
+                        message: "malformed local-shell-capability frame",
+                      })
+                      return
+                    }
                     const status = localShellBridge.setCapability(
                       { ...frame, sandbox: false },
                       (out) => {

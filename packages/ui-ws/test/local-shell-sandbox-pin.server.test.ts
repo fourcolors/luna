@@ -209,3 +209,159 @@ describe("local-shell sandbox trust pin", () => {
     expect(unattended[0].sandbox).toBe(true)
   })
 })
+
+/**
+ * Regression test: a malformed `local-shell-capability` frame must never
+ * reach the bridge.
+ *
+ * Inbound frames are JSON.parse'd with only `type` checked, so before the
+ * guard a WS client could register with a non-string `label` (or a truthy
+ * non-boolean `fullAccess`, or non-string `roots` entries). The bridge
+ * stores the frame verbatim, and `dedupeByLabel` sorts on
+ * `label.localeCompare` — with two clients attached the comparator runs
+ * and throws `TypeError: localeCompare is not a function`, breaking
+ * `listTargets()` for every thread (local_shell_list_roots,
+ * local_shell_run's resolve, smart-bar git-cwd) until the bad registration
+ * goes away. These tests pin the guard at the transport: malformed frames
+ * get an explicit `accepted: false` status and are never registered.
+ */
+describe("local-shell malformed capability frame", () => {
+  let shutdown: (() => Promise<void>) | undefined
+  let bridge: ReturnType<typeof createLocalShellBridge> | undefined
+  const sockets: WebSocket[] = []
+  afterEach(async () => {
+    for (const ws of sockets.splice(0)) {
+      try {
+        ws.close()
+      } catch {
+        /* ignore */
+      }
+    }
+    await shutdown?.()
+    shutdown = undefined
+    bridge = undefined
+  })
+
+  /** A well-formed capability frame for the given client. */
+  const goodFrame = (clientId: string, label: string) => ({
+    type: "local-shell-capability",
+    enabled: true,
+    approvalMode: "auto",
+    clientId,
+    label,
+    sandbox: false,
+    platform: "darwin",
+    cwd: "/work",
+    roots: ["/work"],
+    fullAccess: false,
+  })
+
+  /**
+   * Open a connection and keep it open (closing the socket would tear down
+   * the connection's registrations via the ui-ws finalizer, so assertions
+   * about coexisting clients need live sockets). Resolves once hello arrives.
+   */
+  const connectClient = async (
+    url: string,
+  ): Promise<{
+    send: (frame: unknown) => void
+    waitForStatus: (clientId: string) => Promise<ServerFrame>
+  }> => {
+    const ws = new WebSocket(url, {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    })
+    sockets.push(ws)
+    const frames: ServerFrame[] = []
+    await new Promise<void>((resolve, reject) => {
+      ws.on("error", reject)
+      ws.on("message", (raw) => {
+        try {
+          frames.push(JSON.parse(raw.toString()) as ServerFrame)
+        } catch {
+          /* ignore unparseable frames */
+        }
+      })
+      ws.on("open", async () => {
+        const deadline = Date.now() + 2000
+        while (Date.now() < deadline && !frames.some((f) => f.type === "hello")) {
+          await new Promise((r) => setTimeout(r, 10))
+        }
+        resolve()
+      })
+    })
+    return {
+      send: (frame) => ws.send(JSON.stringify(frame)),
+      waitForStatus: async (clientId) => {
+        const deadline = Date.now() + 2000
+        for (;;) {
+          const found = frames.find(
+            (f) =>
+              f.type === "local-shell-status" &&
+              (f as { clientId?: unknown }).clientId === clientId,
+          )
+          if (found !== undefined) return found
+          if (Date.now() > deadline) {
+            throw new Error(`no local-shell-status for ${clientId}`)
+          }
+          await new Promise((r) => setTimeout(r, 10))
+        }
+      },
+    }
+  }
+
+  it("a non-string label is rejected and cannot poison listTargets", async () => {
+    const rig = await startRig()
+    shutdown = rig.shutdown
+    bridge = rig.bridge
+    const good = await connectClient(rig.url)
+    good.send(goodFrame("cli_good", "laptop"))
+    expect(await good.waitForStatus("cli_good")).toEqual(
+      expect.objectContaining({ accepted: true }),
+    )
+    const bad = await connectClient(rig.url)
+    bad.send({ ...goodFrame("cli_bad", "rogue"), label: 123 })
+    expect(await bad.waitForStatus("cli_bad")).toEqual(
+      expect.objectContaining({
+        accepted: false,
+        message: "malformed local-shell-capability frame",
+      }),
+    )
+    // Pre-fix the bad client registered, and this threw TypeError
+    // (localeCompare is not a function) once two clients were attached.
+    expect(bridge!.listTargets().map((t) => t.clientId)).toEqual([
+      "cli_good",
+    ])
+  })
+
+  it("a truthy non-boolean fullAccess is rejected", async () => {
+    const rig = await startRig()
+    shutdown = rig.shutdown
+    bridge = rig.bridge
+    const client = await connectClient(rig.url)
+    // The string "false" is truthy: without the guard it would read as
+    // full access.
+    client.send({ ...goodFrame("cli_str", "laptop"), fullAccess: "false" })
+    expect(await client.waitForStatus("cli_str")).toEqual(
+      expect.objectContaining({
+        accepted: false,
+        message: "malformed local-shell-capability frame",
+      }),
+    )
+    expect(bridge!.listTargets()).toEqual([])
+  })
+
+  it("non-string roots entries are rejected", async () => {
+    const rig = await startRig()
+    shutdown = rig.shutdown
+    bridge = rig.bridge
+    const client = await connectClient(rig.url)
+    client.send({ ...goodFrame("cli_roots", "laptop"), roots: ["/work", 42] })
+    expect(await client.waitForStatus("cli_roots")).toEqual(
+      expect.objectContaining({
+        accepted: false,
+        message: "malformed local-shell-capability frame",
+      }),
+    )
+    expect(bridge!.listTargets()).toEqual([])
+  })
+})
