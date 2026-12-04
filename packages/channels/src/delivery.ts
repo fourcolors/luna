@@ -952,7 +952,6 @@ export const subscribeAndDeliver = (
                   yield* Ref.set(currentDeltaText, "")
                   yield* Ref.set(lastEditedText, "")
                   yield* Ref.set(currentStatusLine, "")
-                  yield* Ref.set(toolSteps, [])
                 }
                 // The turn is over for every capability: a failed
                 // final-only / discrete-chunks turn ends with
@@ -967,6 +966,14 @@ export const subscribeAndDeliver = (
                 // (Stream-edit accumulates into the buffer too, so this
                 // reset is unconditional, not capability-gated.)
                 yield* Ref.set(turnBuffer, "")
+                // Same for the tool steps: tool-call / tool-result append
+                // for every capability, but only stream-edit ever read or
+                // reset them — a failed final-only / discrete-chunks turn
+                // would leave its steps in place, and the array would grow
+                // by one entry per tool call for the fiber's lifetime.
+                // (Stream-edit accumulates into the steps too, so this
+                // reset is unconditional, not capability-gated.)
+                yield* Ref.set(toolSteps, [])
                 break
               }
 
@@ -1025,8 +1032,6 @@ export const subscribeAndDeliver = (
                   yield* Ref.set(turnBuffer, "")
                   yield* Ref.set(lastEditedText, "")
                   yield* Ref.set(currentStatusLine, "")
-                  // Reset tool tracking state for the next turn.
-                  yield* Ref.set(toolSteps, [])
                 } else if (capability === "final-only") {
                   const buffered = yield* Ref.get(turnBuffer)
                   if (buffered.length > 0) {
@@ -1040,6 +1045,14 @@ export const subscribeAndDeliver = (
                 } else if (capability === "discrete-chunks") {
                   yield* Ref.set(turnBuffer, "")
                 }
+                // Reset tool tracking state for the next turn. This is
+                // unconditional, not capability-gated: tool-call /
+                // tool-result append steps for every capability, but only
+                // the stream-edit branch above ever read or reset them —
+                // leaving a final-only / discrete-chunks turn's steps in
+                // place would grow the array by one entry per tool call
+                // for the fiber's lifetime.
+                yield* Ref.set(toolSteps, [])
                 // The turn is over; drop its target snapshot so the next
                 // turn resolves the (possibly newer) target from the service.
                 yield* Ref.set(turnTarget, null)
