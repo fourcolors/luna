@@ -2465,6 +2465,61 @@ describe.skipIf(!hasBunSqlite)("SqliteVectorBackend (bun:sqlite + Stub embedder)
     expect(arr.find((r) => r.record.id === "hnsw-blob")).toBeUndefined()
   })
 
+  it("HNSW #3: namespace-scoped search finds rows outside the global top-K", async () => {
+    // Regression: rankByVec over-fetched a fixed K = max(limit*4, 50) and
+    // pruned by namespace afterwards, so a small/distant namespace whose
+    // rows sat outside the global top-K searched as empty. The fix grows K
+    // adaptively until `limit` in-namespace rows are found (or K covers
+    // the table). 60 near-query rows in ns-a fill the first K=50 fetch;
+    // the 3 orthogonal ns-b rows must still come back.
+    const initMod = await import("../src/backends/vectorlite-init.js")
+    const probe = initMod.initVectorlite()
+    if (!probe.ok) {
+      // eslint-disable-next-line no-console
+      console.log(`[hnsw] skipping — vectorlite unavailable: ${probe.reason}`)
+      return
+    }
+    const out = await run(
+      Effect.gen(function* () {
+        const b = yield* SqliteVectorBackend
+        for (let i = 0; i < 60; i++) {
+          yield* b.put(
+            makeRecord({
+              id: `starve-a-${i}`,
+              namespace: "ns-a",
+              kind: "note",
+              content: { text: `alpha beta gamma delta epsilon ${i}` },
+            }),
+          )
+        }
+        for (let i = 0; i < 3; i++) {
+          yield* b.put(
+            makeRecord({
+              id: `starve-b-${i}`,
+              namespace: "ns-b",
+              kind: "note",
+              content: { text: `zebra quantum xylophone yurt ${i}` },
+            }),
+          )
+        }
+        return yield* Stream.runCollect(
+          b.search({
+            queryText: "alpha beta gamma delta epsilon",
+            namespace: "ns-b",
+            topK: 5,
+          }),
+        )
+      }),
+    )
+    const arr = Array.from(out)
+    expect(arr.length).toBe(3)
+    expect(arr.map((r) => r.record.id).sort()).toEqual([
+      "starve-b-0",
+      "starve-b-1",
+      "starve-b-2",
+    ])
+  })
+
   it("Performance #1: HNSW search p95 < 50ms at N=1000 (skipif HNSW unavailable)", async () => {
     // Probe whether vectorlite is wired up on this machine WITHOUT resetting
     // the cache (resetting after a Database has been opened would fail

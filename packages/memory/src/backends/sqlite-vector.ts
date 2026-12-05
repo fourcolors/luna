@@ -809,6 +809,11 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
             LIMIT ?`,
         )
 
+        // Total vector rows — the cap for adaptive HNSW over-fetch in
+        // rankByVec: knn with K >= this count returns every row, so growing
+        // K to this bound guarantees filtered search matches naive recall.
+        const countVecStmt = db.query(`SELECT COUNT(*) AS n FROM memory_vectors`)
+
         // Phase 27 HNSW prepared statements (only used when hnswEnabled).
         // Vectorlite returns L2² distance; embeddings are L2-normalized
         // upstream so cosine ≈ 1 - distance/2. We bind a Buffer (Float32
@@ -1121,33 +1126,48 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
               queryVec.byteOffset,
               queryVec.byteLength,
             )
-            const k =
-              namespace !== undefined || scope !== undefined
-                ? Math.max(limit * 4, 50)
-                : limit
-            const rows = (
-              scope !== undefined
-                ? namespace !== undefined
-                  ? hnswByNsScopeStmt!.all(
-                      queryBuf,
-                      k,
-                      namespace,
-                      scope.subjectId,
-                      scope.observerId,
-                    )
-                  : hnswAllScopeStmt!.all(
-                      queryBuf,
-                      k,
-                      scope.subjectId,
-                      scope.observerId,
-                    )
-                : namespace !== undefined
-                  ? hnswByNsStmt.all(queryBuf, k, namespace)
-                  : hnswAllStmt.all(queryBuf, k)
-            ) as {
-              id: string
-              distance: number
-            }[]
+            const filtered = namespace !== undefined || scope !== undefined
+            const runHnsw = (k: number) =>
+              (
+                scope !== undefined
+                  ? namespace !== undefined
+                    ? hnswByNsScopeStmt!.all(
+                        queryBuf,
+                        k,
+                        namespace,
+                        scope.subjectId,
+                        scope.observerId,
+                      )
+                    : hnswAllScopeStmt!.all(
+                        queryBuf,
+                        k,
+                        scope.subjectId,
+                        scope.observerId,
+                      )
+                  : namespace !== undefined
+                    ? hnswByNsStmt.all(queryBuf, k, namespace)
+                    : hnswAllStmt.all(queryBuf, k)
+              ) as {
+                id: string
+                distance: number
+              }[]
+            // Adaptive over-fetch: HNSW returns the global top-K before the
+            // namespace/scope WHERE prunes, so a fixed over-fetch can starve
+            // a small or distant namespace (the search returns [] despite
+            // matches existing). Grow K until `limit` in-filter rows are
+            // found or K covers the whole vector table, which guarantees the
+            // same recall as the naive fallback. Unfiltered searches need no
+            // loop: nothing prunes, so K = limit is exact.
+            let k = filtered ? Math.max(limit * 4, 50) : limit
+            let rows = runHnsw(k)
+            if (filtered) {
+              while (rows.length < limit) {
+                const total = (countVecStmt.get() as { n: number }).n
+                if (k >= total) break
+                k = Math.min(k * 4, total)
+                rows = runHnsw(k)
+              }
+            }
             // L2² → cosine for L2-normalized embeddings. Clamp to [-1, 1]
             // to be safe for tiny floating-point overshoots.
             const scored = rows.map((r) => {
