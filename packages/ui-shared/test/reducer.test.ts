@@ -174,6 +174,73 @@ describe("reducer", () => {
     expect(t.throughSeq).toBe(5)
   })
 
+  it("thread-snapshot keeps live messages newer than a stale re-paint snapshot", () => {
+    let s = reduce(initialState, {
+      type: "thread-created",
+      thread: summary("x"),
+    })
+    s = reduce(s, {
+      type: "thread-snapshot",
+      threadId: "x",
+      throughSeq: 1,
+      messages: [chatMsg("u1", 0, "user", "hi"), chatMsg("a1", 1, "assistant", "hey")],
+    })
+    s = reduce(s, {
+      type: "assistant-done",
+      threadId: "x",
+      turnId: "t1",
+      seq: 2,
+      message: chatMsg("a2", 2, "assistant", "fresh"),
+    })
+    // The re-paint snapshot was built before the turn completed, so it lags
+    // the live frames; it arrives after them. Wholesale replace would drop
+    // the just-finished answer from the thread view.
+    s = reduce(s, {
+      type: "thread-snapshot",
+      threadId: "x",
+      throughSeq: 1,
+      messages: [chatMsg("u1", 0, "user", "hi"), chatMsg("a1", 1, "assistant", "hey")],
+    })
+    const t = s.threads.get("x")!
+    expect(t.messages.map((m) => m.id)).toEqual(["u1", "a1", "a2"])
+    expect(t.throughSeq).toBe(2)
+  })
+
+  it("thread-snapshot does not duplicate when the fresh snapshot already covers the live message", () => {
+    let s = reduce(initialState, {
+      type: "thread-created",
+      thread: summary("x"),
+    })
+    s = reduce(s, {
+      type: "thread-snapshot",
+      threadId: "x",
+      throughSeq: 1,
+      messages: [chatMsg("u1", 0, "user", "hi"), chatMsg("a1", 1, "assistant", "hey")],
+    })
+    s = reduce(s, {
+      type: "assistant-done",
+      threadId: "x",
+      turnId: "t1",
+      seq: 2,
+      message: chatMsg("a2", 2, "assistant", "fresh"),
+    })
+    // Fresh snapshot built after the turn completed: it already holds the
+    // message, so the merge must not append it a second time.
+    s = reduce(s, {
+      type: "thread-snapshot",
+      threadId: "x",
+      throughSeq: 2,
+      messages: [
+        chatMsg("u1", 0, "user", "hi"),
+        chatMsg("a1", 1, "assistant", "hey"),
+        chatMsg("a2", 2, "assistant", "fresh"),
+      ],
+    })
+    const t = s.threads.get("x")!
+    expect(t.messages.map((m) => m.id)).toEqual(["u1", "a1", "a2"])
+    expect(t.throughSeq).toBe(2)
+  })
+
   it("user-accepted appends; duplicate seq <= throughSeq is deduped", () => {
     let s = reduce(initialState, { type: "thread-created", thread: summary("x") })
     s = reduce(s, {
