@@ -430,10 +430,18 @@ export const reduce = (state: UIState, action: Action): UIState => {
       }
       const next = new Map(state.threads)
       const cur = state.threads.get(frame.threadId)
+      // A re-paint snapshot can be STALE: the server builds it while the live
+      // forwarder keeps streaming (ui-ws awaits the snapshot without the
+      // subscribe mutex), so a message appended after the snapshot was built
+      // is newer than the snapshot's throughSeq. Keep such messages (seq
+      // above the snapshot's mark) instead of dropping them: they cannot
+      // duplicate anything the snapshot holds, since every snapshot message
+      // sits at or below its throughSeq by construction.
+      const newer = (cur?.messages ?? []).filter((m) => m.seq > frame.throughSeq)
       next.set(frame.threadId, {
         summary: cur?.summary ?? placeholder,
-        messages: frame.messages,
-        throughSeq: frame.throughSeq,
+        messages: [...frame.messages, ...newer],
+        throughSeq: Math.max(frame.throughSeq, ...newer.map((m) => m.seq)),
         inFlight: cur?.inFlight ?? null,
         lastError: cur?.lastError ?? null,
         artifacts: cur?.artifacts ?? [],
