@@ -62,9 +62,29 @@ export function put(
   // Copy: the caller's array must not alias the cache, or a later mutation of
   // the frame's message list would rewrite history already handed out.
   const list = Array.isArray(messages) ? messages.slice() : []
+  const nextSeq = Number.isFinite(throughSeq) ? (throughSeq as number) : -1
+  // A re-paint snapshot can be STALE: the server builds it while the live
+  // forwarder keeps streaming (ui-ws awaits the snapshot without the
+  // subscribe mutex), so a message appended after the snapshot was built is
+  // newer than the snapshot's throughSeq. Keep such messages (seq above the
+  // snapshot's mark) instead of dropping them: they cannot duplicate
+  // anything the snapshot holds, since every snapshot message sits at or
+  // below its throughSeq by construction.
+  const prev = ctx.state.threadCache[threadId]
+  let mergedSeq = nextSeq
+  if (prev) {
+    for (const m of prev.messages) {
+      if (!m || typeof m !== "object") continue
+      const s = (m as { seq?: unknown }).seq
+      if (typeof s === "number" && Number.isFinite(s) && s > nextSeq) {
+        list.push(m)
+        if (s > mergedSeq) mergedSeq = s
+      }
+    }
+  }
   ctx.state.threadCache[threadId] = {
     messages: list,
-    throughSeq: Number.isFinite(throughSeq) ? (throughSeq as number) : -1,
+    throughSeq: mergedSeq,
   }
 }
 
