@@ -549,7 +549,19 @@ export function createFrames(ctx: FramesCtx) {
     // Always refresh the per-thread cache — even a late snapshot for a
     // non-active thread keeps switch-back instant (and correct after a
     // background turn finished while we were elsewhere).
+    // A re-paint snapshot is built while the live forwarder keeps streaming,
+    // so it can be STALE relative to messages already appended to the cache
+    // (a turn that finished after the snapshot was built). put() keeps those
+    // newer messages; remember the staleness so the visible transcript below
+    // is painted from the merged cache instead of wiped with the stale
+    // snapshot.
+    let staleSnapshot = false;
     if (frame && frame.threadId) {
+      const cached = ThreadCache.get(frame.threadId);
+      staleSnapshot =
+        !!cached &&
+        Number.isFinite(frame.throughSeq) &&
+        cached.throughSeq > frame.throughSeq;
       ThreadCache.put(frame.threadId, frame.messages || [], frame.throughSeq);
       // Live subagents in the sidebar: ask for THIS thread's current tree.
       // The broadcast only fires on CHANGE, so a window that attaches
@@ -581,7 +593,14 @@ export function createFrames(ctx: FramesCtx) {
     // chat-messages container against the chat model in one pass.
     WebSocketEngine.clearSubscribeTimeout();        // reattach SUCCEEDED — we're back on a thread
     ChatState.reset();
-    ChatState.loadHistory(frame.messages || []);
+    // A stale re-paint snapshot must not wipe live messages newer than it:
+    // paint from the merged cache (snapshot + preserved newer messages)
+    // instead of loading the stale snapshot over the finished turn.
+    if (staleSnapshot) {
+      ThreadCache.paint(frame.threadId);
+    } else {
+      ChatState.loadHistory(frame.messages || []);
+    }
     if (ChatState.turns.length === 0) {
       ChatState.appendBanner('This thread is empty. Type a message below to start chatting!');
     }

@@ -1201,6 +1201,55 @@ describe('Luna Chat Window (chat.html) - Behavioral Tests', () => {
       expect(chat.querySelectorAll('.msg.user')).toHaveLength(1)
     })
 
+    it('a stale re-paint thread-snapshot does not discard a live message newer than the snapshot', () => {
+      // The snapshot's restart-survival tail persists the thread id via core.invoke.
+      ;(window as any).__TAURI__.core = { invoke: vi.fn(async () => null) }
+      M().State.activeThreadId = 'th-stale'
+      M().handleFrame({
+        type: 'thread-snapshot',
+        threadId: 'th-stale',
+        throughSeq: 2,
+        messages: [
+          { role: 'user', text: 'q', seq: 1 },
+          { role: 'assistant', text: 'a1', seq: 2 },
+        ],
+      })
+      M().ChatLoop.flush()
+      expect(chat.querySelectorAll('.msg.assistant')).toHaveLength(1)
+
+      // The turn completes: its delta + done stream in while the server is
+      // still awaiting the re-paint snapshot, so they arrive first.
+      M().handleFrame({ type: 'assistant-delta', threadId: 'th-stale', turnId: 't1', text: 'a2' })
+      M().handleFrame({
+        type: 'assistant-done',
+        threadId: 'th-stale',
+        turnId: 't1',
+        message: { role: 'assistant', text: 'a2', seq: 3 },
+      })
+      M().ChatLoop.flush()
+      expect(chat.querySelectorAll('.msg.assistant')).toHaveLength(2)
+
+      // The re-paint snapshot was built before the turn completed, so it
+      // lags the live frames; it arrives after them. The just-finished
+      // answer must survive it, in view and in the cache.
+      M().handleFrame({
+        type: 'thread-snapshot',
+        threadId: 'th-stale',
+        throughSeq: 2,
+        messages: [
+          { role: 'user', text: 'q', seq: 1 },
+          { role: 'assistant', text: 'a1', seq: 2 },
+        ],
+      })
+      M().ChatLoop.flush()
+      const assistants = chat.querySelectorAll('.msg.assistant')
+      expect(assistants).toHaveLength(2)
+      expect(assistants[1].textContent).toContain('a2')
+      const entry = M().ThreadCache.get('th-stale')
+      expect(entry.messages.map((m: any) => m.seq)).toEqual([1, 2, 3])
+      expect(entry.throughSeq).toBe(3)
+    })
+
     it('user-accepted for a thread that is not on screen leaves the visible transcript alone', () => {
       M().State.activeThreadId = 'th-visible'
       M().handleFrame({ type: 'user-accepted', threadId: 'th-background', message: { role: 'user', text: 'elsewhere', ts: Date.now() } })
