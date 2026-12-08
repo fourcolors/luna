@@ -124,6 +124,28 @@ describe("sandbox local shell", () => {
     })
   })
 
+  it("gives stdin-reading commands EOF instead of hanging to timeout", async () => {
+    const root = tempDir()
+    await expect(executeSandboxLocalShellRequest({
+      type: "local-shell-request",
+      requestId: "req_stdin",
+      threadId: "thr_1",
+      command: "cat; echo done",
+      cwd: root,
+      timeoutMs: 2_000,
+    }, {
+      cwd: root,
+      sandboxRoot: root,
+      env: { PATH: process.env.PATH },
+      timeoutMs: 2_000,
+    })).resolves.toMatchObject({
+      approved: true,
+      exitCode: 0,
+      stdout: "done\n",
+      timedOut: false,
+    })
+  })
+
   it("treats a trailing-slash sandbox root as the same root", () => {
     const home = tempDir()
     const root = tempDir()
