@@ -317,6 +317,10 @@ export const executeLocalCommand = async (
       cwd,
       env: options.env ?? process.env,
       detached: process.platform !== "win32",
+      // No stdin channel exists in the protocol; an open pipe would make
+      // stdin-reading commands (cat, grep with no file) hang to timeout.
+      // Mirrors Stdio::null() in the Rust executor (shell.rs).
+      stdio: ["ignore", "pipe", "pipe"],
     })
 
     const stdout = new BoundedOutputBuffer(options.maxOutputBytes)

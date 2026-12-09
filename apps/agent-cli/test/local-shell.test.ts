@@ -238,6 +238,20 @@ describe("executeLocalCommand", () => {
     expect(result.timedOut).toBe(false)
   })
 
+  it("gives stdin-reading commands EOF instead of hanging to timeout", async () => {
+    const result = await executeLocalCommand({
+      ...baseCommandOptions(cwd),
+      request: {
+        ...baseCommandOptions(cwd).request,
+        command: "cat; echo done",
+        cwd,
+      },
+    })
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout).toBe("done\n")
+    expect(result.timedOut).toBe(false)
+  })
+
   it("does not expose Luna token environment to local commands", async () => {
     const result = await executeLocalCommand({
       ...baseCommandOptions(cwd),
