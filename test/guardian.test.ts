@@ -329,8 +329,12 @@ describe("luna-guardian", () => {
     expect(timer).toContain("OnUnitInactiveSec=2min")
     expect(timer).toContain("Persistent=true")
     const alert = readFileSync(join(units, "luna-guardian-alert-stable.service"), "utf8")
-    expect(alert).toContain(`${current}/luna-pager`)
+    // The alert runs the DURABLE pager copy outside every engine dir, so it
+    // survives corruption of the engine it reports on.
+    expect(alert).toContain(`ExecStart=${join(pins, "pager-stable", "luna-pager")} luna-guardian-stable`)
+    expect(alert).not.toContain(`${current}/luna-pager`)
     expect(alert).not.toContain("/root/luna/stable/repo/scripts/luna-pager")
+    expect(statSync(join(pins, "pager-stable", "luna-pager")).size).toBeGreaterThan(0)
     expect(alert).toContain(`Environment=LUNA_HOME=${lunaHome}`)
     expect(alert).toContain(`EnvironmentFile=-${lunaHome}/pager.env`)
     expect(alert).not.toContain(`${state}/pager.env`)
@@ -389,66 +393,31 @@ describe("luna-guardian", () => {
     expect(clean.status, clean.stdout + clean.stderr).toBe(0)
   })
 
-  it("a pin published by an older (pre-deploy-cli) engine, missing the binary, is still classified complete", () => {
+  it("a pin missing deploy-cli (e.g. published by an older pre-deploy-cli engine) is not intact and gets re-published", () => {
     const h = makeConvergedHarnessWithDeployCli("luna-guardian-pre-deploy-cli-")
     installHarness(h)
     const current = join(h.env.LUNA_GUARDIAN_PIN_BASE as string, "current-stable")
     expect(existsSync(join(current, "deploy-cli"))).toBe(true)
-    // Simulate a pin an older engine (pre-S21) published: .complete already
-    // present, deploy-cli never existed. The completeness classifier under
-    // test is install_guardian's converged fast-path (scripts/luna-guardian
-    // ~:1217-1218): `.complete` plus `-x luna-guardian`/`-x luna-pager`, which
-    // names neither deploy-cli nor any binary.
+    // .complete present, deploy-cli gone. engine_intact (scripts/luna-guardian)
+    // requires deploy-cli, so neither the converged fast-path nor
+    // publish_engine's early return may trust this pin any more: it is
+    // removed and re-published, which restores the binary.
     rmSync(join(current, "deploy-cli"))
     expect(existsSync(join(current, ".complete"))).toBe(true)
 
-    // Drive the classifier directly by re-running `install` from the
-    // CHECKOUT (h.guardian) - not `check`, and not through the pin symlink.
-    // `check` cannot reach it here: makeConvergedHarnessWithDeployCli's
-    // engine sha equals P_REPO HEAD, so refresh_guardian_if_needed's early
-    // return (scripts/luna-guardian:476) fires before install_guardian is
-    // ever called. Running `install` THROUGH the pin symlink is also wrong -
-    // production only ever invokes it from a checkout (refresh_guardian_
-    // if_needed re-execs "$P_REPO/scripts/luna-guardian install", never the
-    // pin's own copy) - and install_guardian's un-physical `cd "$SCRIPT_DIR/
-    // .." ` would resolve `root` to PIN_BASE, not the engine's real root, if
-    // run through the symlink.
-    //
-    // The fast-path returns 0 SILENTLY (no stdout). Falling through to a
-    // full re-install - e.g. a future change that adds `-x "$current/
-    // deploy-cli"` to the fast-path condition - prints "luna-guardian:
-    // installed ...", so stdout is what proves which branch actually ran.
+    // Run `install` from the CHECKOUT (h.guardian), as production does
+    // (refresh_guardian_if_needed re-execs "$P_REPO/scripts/luna-guardian
+    // install", never the pin's own copy). The fast-path is silent; a full
+    // re-install prints "luna-guardian: installed ...".
     const reinstall = spawnSync("bash", [h.guardian, "install", "stable"], {
       cwd: root,
       encoding: "utf8",
       env: { ...h.env, LUNA_TEST_RUNTIME_MATCHES_CHECKOUT: "true" },
     })
     expect(reinstall.status, reinstall.stdout + reinstall.stderr).toBe(0)
-    expect(reinstall.stdout, "must take the converged fast-path, not fall through to a full re-install").toBe("")
-    expect(existsSync(join(current, "deploy-cli")), "fast-path must not resurrect the missing binary").toBe(false)
-
-    // render_control_plane (scripts/luna-guardian:~1016) is the OTHER call
-    // site sharing this exact completeness classifier - it fires on every
-    // ordinary `check` tick that finds control-plane drift, not just a
-    // by-hand `install` re-run. Force real drift (delete the rendered timer
-    // unit) so this tick genuinely reaches render_control_plane, and prove
-    // its own `-x luna-guardian`/`-x luna-pager` gate tolerates the missing
-    // binary too - the same property, through the path production actually
-    // walks every tick.
-    const timer = join(h.env.LUNA_TEST_SYSTEMD_DIR as string, "luna-guardian-stable.timer")
-    rmSync(timer)
-    const check = spawnSync("bash", [h.guardian, "check", "stable"], {
-      cwd: root,
-      encoding: "utf8",
-      env: { ...h.env, LUNA_TEST_RUNTIME_MATCHES_CHECKOUT: "true" },
-    })
-    expect(check.status, check.stdout + check.stderr).toBe(0)
-    // Proves the tick actually reached render_control_plane (not merely that
-    // it exited 0) - without this, a future change that returned early would
-    // pass vacuously and the completeness-gate coverage above it would
-    // silently stop meaning anything.
-    expect(existsSync(timer), "the deleted timer must have been re-rendered - this tick must have reached render_control_plane").toBe(true)
-    expect(existsSync(join(current, "deploy-cli")), "render_control_plane's completeness gate must not resurrect the missing binary either").toBe(false)
+    expect(reinstall.stdout, "must fall through to a full re-install, not the converged fast-path").toContain("luna-guardian: installed stable")
+    expect(reinstall.stderr).toContain("has .complete but is not intact")
+    expect(statSync(join(current, "deploy-cli")).size, "re-publish must restore the missing binary").toBeGreaterThan(0)
   })
 
   it("install defers (rc 10) rather than dying when bun is unavailable on the publishing host", () => {
@@ -1738,14 +1707,126 @@ exit 0
     rmSync(join(target, "luna-pager"))
 
     // Pre-fix the fast-path checked only .complete and returned silent 0,
-    // masking a broken alert pager until the first real page was needed.
+    // masking a broken alert pager until the first real page was needed. The
+    // pin is now classified not intact, so install re-publishes it.
     const repair = spawnSync("bash", [h.guardian, "install", "stable"], {
       cwd: root,
       encoding: "utf8",
       env: { ...h.env, LUNA_TEST_RUNTIME_MATCHES_CHECKOUT: "true" },
     })
-    expect(repair.status).not.toBe(0)
-    expect(repair.stderr).toContain("guardian engine is incomplete")
+    expect(repair.status, repair.stdout + repair.stderr).toBe(0)
+    expect(repair.stdout).toContain("luna-guardian: installed stable")
+    expect(statSync(join(target, "luna-pager")).size).toBeGreaterThan(0)
+  })
+
+  it("a pin whose files a crash left 0 bytes behind a .complete marker is re-published, not converged", () => {
+    // The power-loss shape: renames and .complete survived, every file's data
+    // did not. `-f .complete` and `-x` (an empty +x file passes -x) both read
+    // this pin as healthy; engine_intact must not.
+    const h = makeConvergedHarnessWithDeployCli("luna-guardian-zero-byte-pin-")
+    installHarness(h)
+    const pins = h.env.LUNA_GUARDIAN_PIN_BASE as string
+    const target = spawnSync("bash", ["-c", `cd -P "${join(pins, "current-stable")}" && pwd`], { encoding: "utf8" }).stdout.trim()
+    const files = readdirSync(target).filter((name) => name !== ".complete" && name !== "lib")
+      .map((name) => join(target, name))
+      .concat(readdirSync(join(target, "lib")).map((name) => join(target, "lib", name)))
+    for (const file of files) writeFileSync(file, "")
+    expect(existsSync(join(target, ".complete"))).toBe(true)
+    expect(statSync(join(target, "luna-guardian")).size).toBe(0)
+
+    const repair = spawnSync("bash", [h.guardian, "install", "stable"], {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...h.env, LUNA_TEST_RUNTIME_MATCHES_CHECKOUT: "true" },
+    })
+    expect(repair.status, repair.stdout + repair.stderr).toBe(0)
+    expect(repair.stdout, "must not take the converged fast-path").toContain("luna-guardian: installed stable")
+    expect(repair.stderr).toContain("has .complete but is not intact")
+    expect(statSync(join(pins, "current-stable", "luna-guardian")).size).toBeGreaterThan(0)
+    expect(statSync(join(pins, "current-stable", "lib", "luna-deploy.sh")).size).toBeGreaterThan(0)
+    // The re-published pin is converged: a second install is the silent fast-path.
+    const again = spawnSync("bash", [h.guardian, "install", "stable"], {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...h.env, LUNA_TEST_RUNTIME_MATCHES_CHECKOUT: "true" },
+    })
+    expect(again.status, again.stdout + again.stderr).toBe(0)
+    expect(again.stdout).toBe("")
+  })
+
+  it("publish postcondition: a staged engine file that comes out empty refuses to publish", () => {
+    const h = makeConvergedHarnessWithDeployCli("luna-guardian-publish-empty-")
+    installHarness(h)
+    // New sha -> the full install path must PUBLISH a new engine dir.
+    spawnSync("git", ["-C", h.temp, "-c", "user.email=t@t", "-c", "user.name=t",
+      "commit", "-q", "--allow-empty", "-m", "advance"], { encoding: "utf8" })
+    // A cp that leaves one copied script empty (inert unless the env names
+    // it). bash -n and chmod +x both accept an empty file, so only the new
+    // non-empty postcondition can catch it.
+    writeStub(join(h.temp, "bin", "cp"), `#!/usr/bin/env bash
+/bin/cp "$@" || exit $?
+dest="\${@: -1}"
+if [[ -n "\${LUNA_TEST_CP_EMPTY_NAME:-}" && -d "$dest" && -e "$dest/\$LUNA_TEST_CP_EMPTY_NAME" ]]; then
+  : > "$dest/\$LUNA_TEST_CP_EMPTY_NAME"
+fi
+`)
+    const pins = h.env.LUNA_GUARDIAN_PIN_BASE as string
+    const newSha = spawnSync("git", ["-C", h.temp, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim()
+    const install = spawnSync("bash", [h.guardian, "install", "stable"], {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...h.env, LUNA_TEST_RUNTIME_MATCHES_CHECKOUT: "true", LUNA_TEST_CP_EMPTY_NAME: "luna-doctor" },
+    })
+    expect(install.status).not.toBe(0)
+    expect(install.stderr).toMatch(/POSTCONDITION: staged engine file luna-doctor is missing or empty/)
+    expect(existsSync(join(pins, `engine@${newSha}`)), "nothing may be published").toBe(false)
+    expect(readdirSync(pins).filter((name) => name.includes(".tmp.")), "staging is cleaned up").toEqual([])
+  })
+
+  it("the alert unit runs a durable pager that survives the engine's own luna-pager being emptied", () => {
+    const h = makeConvergedHarnessWithDeployCli("luna-guardian-durable-pager-")
+    installHarness(h)
+    const pins = h.env.LUNA_GUARDIAN_PIN_BASE as string
+    const durable = join(pins, "pager-stable", "luna-pager")
+    const alert = readFileSync(join(h.env.LUNA_TEST_SYSTEMD_DIR as string, "luna-guardian-alert-stable.service"), "utf8")
+    expect(alert).toContain(`ExecStart=${durable} luna-guardian-stable`)
+    const original = readFileSync(join(root, "scripts", "luna-pager"), "utf8")
+    expect(readFileSync(durable, "utf8")).toBe(original)
+    expect(statSync(durable).mode & 0o100).toBe(0o100)
+
+    // Empty the engine's copy: the durable pager is an independent file.
+    const target = spawnSync("bash", ["-c", `cd -P "${join(pins, "current-stable")}" && pwd`], { encoding: "utf8" }).stdout.trim()
+    writeFileSync(join(target, "luna-pager"), "")
+    expect(readFileSync(durable, "utf8")).toBe(original)
+    // Repairing the engine never sources the pager from a non-intact engine,
+    // and the durable copy stays good throughout.
+    const repair = spawnSync("bash", [h.guardian, "install", "stable"], {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...h.env, LUNA_TEST_RUNTIME_MATCHES_CHECKOUT: "true" },
+    })
+    expect(repair.status, repair.stdout + repair.stderr).toBe(0)
+    expect(readFileSync(durable, "utf8")).toBe(original)
+  })
+
+  it("a missing or empty durable pager is control-plane drift the check tick repairs", () => {
+    const h = makeConvergedHarnessWithDeployCli("luna-guardian-durable-pager-drift-")
+    // See SIGNATURE 1's comment: unrelated to the durable pager.
+    h.env.LUNA_TEST_GUARDIAN_UNIT_PATHS_CURRENT = "true"
+    installHarness(h)
+    expect(runPinnedCheck(h).status).toBe(0)
+    const durable = join(h.env.LUNA_GUARDIAN_PIN_BASE as string, "pager-stable", "luna-pager")
+    writeFileSync(durable, "")
+    const tick = runPinnedCheck(h)
+    expect(tick.status, tick.stdout + tick.stderr).toBe(0)
+    expect(tick.stderr).toContain("control-plane drift detected")
+    expect(tick.stderr).toContain("updated durable pager")
+    expect(readFileSync(durable, "utf8")).toBe(readFileSync(join(root, "scripts", "luna-pager"), "utf8"))
+
+    rmSync(join(h.env.LUNA_GUARDIAN_PIN_BASE as string, "pager-stable"), { recursive: true })
+    const again = runPinnedCheck(h)
+    expect(again.status, again.stdout + again.stderr).toBe(0)
+    expect(statSync(durable).size).toBeGreaterThan(0)
   })
 
   it("prune postcondition: pre-existing corruption of ANOTHER pin warns with attribution, never dies", () => {
