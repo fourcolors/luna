@@ -14,12 +14,13 @@ import * as path from "node:path"
 import { describe, expect, it, beforeAll } from "vitest"
 
 interface Sandbox {
-  buildSrcdoc: (html: string) => string
-  buildMcpSrcdoc: (html: string) => string
-  buildGeneratedAppSrcdoc: (html: string) => string
+  buildSrcdoc: (html: string, opts?: unknown) => string
+  buildMcpSrcdoc: (html: string, opts?: unknown) => string
+  buildGeneratedAppSrcdoc: (html: string, opts?: unknown) => string
   subscribeAllowed: (caps: unknown, kind: unknown) => boolean
   SANDBOX_ATTR: string
   CSP: string
+  SCROLLBAR_CSS: string
 }
 let SB: Sandbox
 
@@ -161,5 +162,52 @@ describe("subscribeAllowed (bridge_caps fails closed)", () => {
   it("rejects an empty / non-string kind", () => {
     expect(SB.subscribeAllowed(["obs:*"], "")).toBe(false)
     expect(SB.subscribeAllowed(["obs:*"], null)).toBe(false)
+  })
+})
+
+describe("cage scrollbar styling (Luna ink-wash bar inside widgets)", () => {
+  const builders = () =>
+    [
+      ["buildSrcdoc", SB.buildSrcdoc],
+      ["buildMcpSrcdoc", SB.buildMcpSrcdoc],
+      ["buildGeneratedAppSrcdoc", SB.buildGeneratedAppSrcdoc],
+    ] as const
+
+  it("every cage carries the scrollbar style in <head>, before the author's HTML", () => {
+    for (const [name, build] of builders()) {
+      const doc = build("<p>AUTHOR</p>")
+      expect(doc, name).toContain(SB.SCROLLBAR_CSS)
+      expect(doc.indexOf(SB.SCROLLBAR_CSS), name).toBeLessThan(doc.indexOf("</head>"))
+      expect(doc.indexOf(SB.SCROLLBAR_CSS), name).toBeLessThan(doc.indexOf("AUTHOR"))
+    }
+  })
+
+  it("falls back to the MCP theme variables, then a neutral grey", () => {
+    expect(SB.SCROLLBAR_CSS).toContain("var(--luna-scrollbar-thumb,var(--color-text-tertiary,")
+    expect(SB.SCROLLBAR_CSS).toContain("var(--luna-scrollbar-thumb-hover,var(--color-text-secondary,")
+  })
+
+  it("applies host-provided palette colours as CSS variables", () => {
+    const doc = SB.buildSrcdoc("x", {
+      scrollbar: { thumb: " rgba(67, 53, 47, 0.22) ", thumbHover: "#43352f" },
+    })
+    expect(doc).toContain(":root{--luna-scrollbar-thumb:rgba(67, 53, 47, 0.22);--luna-scrollbar-thumb-hover:#43352f;}")
+  })
+
+  it("drops colour values that could break out of the style tag", () => {
+    for (const bad of [
+      "red;}</style><script>alert(1)</script>",
+      "url(http://evil/x)",
+      "red; background:url(x)",
+      'red"',
+    ]) {
+      const doc = SB.buildSrcdoc("x", { scrollbar: { thumb: bad, thumbHover: bad } })
+      expect(doc, bad).not.toContain("--luna-scrollbar-thumb:")
+      expect(doc, bad).not.toContain("alert(1)")
+    }
+  })
+
+  it("adds no network-capable CSS (CSP stays the only policy)", () => {
+    expect(SB.SCROLLBAR_CSS).not.toMatch(/url\(|@import/)
   })
 })

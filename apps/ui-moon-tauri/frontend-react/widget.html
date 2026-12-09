@@ -327,6 +327,19 @@
     mcpHostHandle = LunaMcpHost.host(hostOpts);
   }
 
+  // The sandboxed iframe cannot read this page's CSS variables, so hand the
+  // cage the current palette's scrollbar ink as resolved colour values. (MCP
+  // apps get these live through the SEP-1865 theme variables instead.)
+  function cageOpts() {
+    var cs = window.getComputedStyle(document.documentElement);
+    return {
+      scrollbar: {
+        thumb: cs.getPropertyValue('--ink-faint'),
+        thumbHover: cs.getPropertyValue('--ink-soft'),
+      },
+    };
+  }
+
   function renderWidget(artifact) {
     lastArtifact = artifact;
     widgetBridgeCaps = Array.isArray(artifact.bridgeCaps) ? artifact.bridgeCaps : [];
@@ -344,7 +357,7 @@
     );
     iframe.setAttribute('referrerpolicy', 'no-referrer');
     if (window.LunaWidgetSandbox) {
-      iframe.srcdoc = LunaWidgetSandbox.buildSrcdoc(artifact.content || '');
+      iframe.srcdoc = LunaWidgetSandbox.buildSrcdoc(artifact.content || '', cageOpts());
     }
     widgetFrame = iframe;
     contentArea.appendChild(iframe);
@@ -380,7 +393,7 @@
     iframe.setAttribute('title', (artifact.title || 'Artifact') + ' (HTML preview)');
     iframe.setAttribute('sandbox', LunaWidgetSandbox.SANDBOX_ATTR);
     iframe.setAttribute('referrerpolicy', 'no-referrer');
-    iframe.srcdoc = LunaWidgetSandbox.buildMcpSrcdoc(artifact.content || '');
+    iframe.srcdoc = LunaWidgetSandbox.buildMcpSrcdoc(artifact.content || '', cageOpts());
     contentArea.appendChild(iframe);
   }
 

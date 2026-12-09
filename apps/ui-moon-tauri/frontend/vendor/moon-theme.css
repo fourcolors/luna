@@ -453,11 +453,36 @@ html[data-theme='dark'] .resize-se::after {
 .tool-card-output,
 .msg.assistant pre { outline: none; }
 
-/* ── Scrollbar base ──────────────────────────────────────────────────── */
-.content-area::-webkit-scrollbar { width: 5px; }
-.content-area::-webkit-scrollbar-thumb {
-  background: var(--ink-faint);
-  border-radius: 3px;
+/* ── Scrollbars (every scroll container on every Moon page) ──────────────
+   One ink-wash scrollbar for the whole app: a thin pill in --ink-faint on a
+   transparent track, darkening to --ink-soft on hover. It used to be styled
+   per selector (.content-area, the chat transcript, the composer, ...), so
+   any scroll region nobody listed (settings panels, launcher, widget bodies)
+   fell back to the stock grey WebKit bar. The bare ::-webkit-scrollbar
+   selector matches every element at the lowest specificity, so a page that
+   genuinely needs a different bar can still override it.
+   The 2px transparent border + padding-box clip draws a 6px thumb inside an
+   8px hit area, which keeps the look thin but easier to grab.
+   We deliberately do NOT set scrollbar-width / scrollbar-color: in WebKit
+   and Chromium the standard properties take precedence over ::-webkit-*
+   and would replace this styling with the plain UA thin bar. */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background-color: var(--ink-faint);
+  background-clip: padding-box;
+  border: 2px solid transparent;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+  background-color: var(--ink-soft);
 }
 
 /* ── Settings form controls (shared by the settings.* panels) ────────────
