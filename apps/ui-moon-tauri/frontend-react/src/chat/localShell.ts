@@ -188,6 +188,13 @@ export function createLocalShell(ctx: LocalShellCtx) {
       this.recomputeEnabled();
       this.updateUI();
       this.sendCapability();
+      // Other windows hold their own State.localShell and registration:
+      // without this, turning access OFF here leaves another window's
+      // fullAccess registration live and the machine still reachable.
+      // Mirrors machineAccessPrompt / SettingsConnectionPanel.
+      try {
+        window.__TAURI__?.core?.invoke?.('hub_event', { name: 'machine-access-changed' })?.catch(() => {});
+      } catch (_) { /* off-Tauri */ }
     },
     updateUI() {
       const ls = State.localShell;

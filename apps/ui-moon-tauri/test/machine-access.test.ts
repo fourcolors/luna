@@ -107,6 +107,19 @@ describe('Feature: toggleFullAccess() persists to localStorage', () => {
     ls.toggleFullAccess() // OFF => ON
     expect(ctx.State.localShell.enabled).toBe(true)
   })
+
+  it('Scenario: toggleFullAccess emits machine-access-changed so other windows re-read', () => {
+    const invoke = vi.fn(() => Promise.resolve())
+    ;(window as any).__TAURI__ = { core: { invoke } }
+    try {
+      const { ctx } = makeCtx()
+      const ls = createLocalShell(ctx)
+      ls.toggleFullAccess() // ON => OFF
+      expect(invoke).toHaveBeenCalledWith('hub_event', { name: 'machine-access-changed' })
+    } finally {
+      delete (window as any).__TAURI__
+    }
+  })
 })
 
 // ── Feature: sendCapability() emits approvalMode:'auto' ───────────────────────
