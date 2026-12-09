@@ -93,6 +93,21 @@ describe("threadCache", () => {
       })
     })
 
+    it("replaces wholesale when a snapshot carries no usable throughSeq", () => {
+      const { ctx } = makeCtx()
+      put(ctx, "a", [{ seq: 1, text: "q" }, { seq: 2, text: "a1" }], 2)
+      // No throughSeq means no mark to merge against. Treating it as -1
+      // would re-append every cached message on top of the snapshot.
+      put(ctx, "a", [{ seq: 1, text: "q" }, { seq: 2, text: "a1" }], undefined)
+      expect(get(ctx, "a")).toEqual({
+        messages: [
+          { seq: 1, text: "q" },
+          { seq: 2, text: "a1" },
+        ],
+        throughSeq: -1,
+      })
+    })
+
     it("defaults a non-finite throughSeq to -1 and a non-array payload to []", () => {
       const { ctx } = makeCtx()
       put(ctx, "a", "not-an-array", undefined)

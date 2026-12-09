@@ -20,8 +20,10 @@
  * defines State/ChatState/ChatLoop.
  *
  * WHAT IT IS FOR: the server's re-snapshot on re-subscribe stays the source of
- * truth. This cache exists to remove the blank flash on switch and make
- * A -> B -> A feel instant. Nothing here is authoritative.
+ * truth for everything at or below its throughSeq. The one exception is a
+ * STALE snapshot: put() keeps cached messages newer than the snapshot's
+ * throughSeq (see put()). This cache exists to remove the blank flash on
+ * switch and make A -> B -> A feel instant. Nothing here is authoritative.
  *
  * THE try/catch SHAPE IS PART OF THE CONTRACT, not defensive noise, and is
  * ported verbatim: a failed `reset()` is tolerated, a failed `loadHistory()`
@@ -70,7 +72,11 @@ export function put(
   // snapshot's mark) instead of dropping them: they cannot duplicate
   // anything the snapshot holds, since every snapshot message sits at or
   // below its throughSeq by construction.
-  const prev = ctx.state.threadCache[threadId]
+  // The merge is only safe against a VALID throughSeq. Without one there is
+  // no mark to compare against: treating it as -1 would re-append every
+  // cached message on top of the snapshot and duplicate the transcript, so a
+  // snapshot with no usable throughSeq replaces the entry wholesale instead.
+  const prev = Number.isFinite(throughSeq) ? ctx.state.threadCache[threadId] : undefined
   let mergedSeq = nextSeq
   if (prev) {
     for (const m of prev.messages) {

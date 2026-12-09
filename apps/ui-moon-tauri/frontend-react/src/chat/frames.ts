@@ -592,13 +592,13 @@ export function createFrames(ctx: FramesCtx) {
     // flush a single render - MessageList.tsx reconciles the entire
     // chat-messages container against the chat model in one pass.
     WebSocketEngine.clearSubscribeTimeout();        // reattach SUCCEEDED — we're back on a thread
-    ChatState.reset();
     // A stale re-paint snapshot must not wipe live messages newer than it:
     // paint from the merged cache (snapshot + preserved newer messages)
     // instead of loading the stale snapshot over the finished turn.
-    if (staleSnapshot) {
-      ThreadCache.paint(frame.threadId);
-    } else {
+    // paint() reports false when the cache entry could not be loaded; fall
+    // back to the snapshot itself rather than leaving the transcript blank.
+    if (!staleSnapshot || !ThreadCache.paint(frame.threadId)) {
+      ChatState.reset();
       ChatState.loadHistory(frame.messages || []);
     }
     if (ChatState.turns.length === 0) {
@@ -738,8 +738,9 @@ export function createFrames(ctx: FramesCtx) {
     // Same cache-convergence rule as the background branches above: the
     // active thread's completed message enters the per-thread cache so an
     // instant paint on switch-back is converged. No-op when there is no
-    // cached entry or no message; the re-subscribe snapshot's put()
-    // wholesale-replaces the entry, so there is no duplication risk.
+    // cached entry or no message. The re-subscribe snapshot's put() replaces
+    // everything at or below its throughSeq and keeps only messages above it,
+    // so this message cannot be duplicated by the next snapshot.
     if (frame.threadId && frame.message) ThreadCache.appendMessage(frame.threadId, frame.message);
     ChatLoop.flush();
     // Spoken replies: this message ended — flush its sentence
