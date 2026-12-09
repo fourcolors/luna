@@ -96,7 +96,7 @@
     "::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}" +
     "::-webkit-scrollbar-thumb{" +
     "background-color:var(--luna-scrollbar-thumb,var(--color-text-tertiary,rgba(128,128,128,.35)));" +
-    "background-clip:padding-box;border:2px solid transparent;border-radius:999px}" +
+    "background-clip:padding-box;border:1px solid transparent;border-radius:999px}" +
     "::-webkit-scrollbar-thumb:hover,::-webkit-scrollbar-thumb:active{" +
     "background-color:var(--luna-scrollbar-thumb-hover,var(--color-text-secondary,rgba(128,128,128,.6)))}"
 
