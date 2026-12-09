@@ -1283,7 +1283,13 @@ const makeChatService = Effect.gen(function* () {
           const collected = yield* store
             .readMessages(
               threadId,
-              snapshotMessageLimit > 0 ? { limit: snapshotMessageLimit } : undefined,
+              // transcriptOnly: count the bound over renderable rows only.
+              // Streaming deltas are ~90% of stored rows; counting them let
+              // a single long turn push all earlier history out of the
+              // snapshot, so opening a thread showed almost nothing.
+              snapshotMessageLimit > 0
+                ? { limit: snapshotMessageLimit, transcriptOnly: true }
+                : undefined,
             )
             .pipe(Stream.runCollect, Effect.orDie)
           const stored = Array.from(collected)
