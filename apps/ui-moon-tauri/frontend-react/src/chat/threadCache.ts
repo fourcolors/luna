@@ -20,8 +20,10 @@
  * defines State/ChatState/ChatLoop.
  *
  * WHAT IT IS FOR: the server's re-snapshot on re-subscribe stays the source of
- * truth. This cache exists to remove the blank flash on switch and make
- * A -> B -> A feel instant. Nothing here is authoritative.
+ * truth for everything at or below its throughSeq. The one exception is a
+ * STALE snapshot: put() keeps cached messages newer than the snapshot's
+ * throughSeq (see put()). This cache exists to remove the blank flash on
+ * switch and make A -> B -> A feel instant. Nothing here is authoritative.
  *
  * THE try/catch SHAPE IS PART OF THE CONTRACT, not defensive noise, and is
  * ported verbatim: a failed `reset()` is tolerated, a failed `loadHistory()`
@@ -62,9 +64,33 @@ export function put(
   // Copy: the caller's array must not alias the cache, or a later mutation of
   // the frame's message list would rewrite history already handed out.
   const list = Array.isArray(messages) ? messages.slice() : []
+  const nextSeq = Number.isFinite(throughSeq) ? (throughSeq as number) : -1
+  // A re-paint snapshot can be STALE: the server builds it while the live
+  // forwarder keeps streaming (ui-ws awaits the snapshot without the
+  // subscribe mutex), so a message appended after the snapshot was built is
+  // newer than the snapshot's throughSeq. Keep such messages (seq above the
+  // snapshot's mark) instead of dropping them: they cannot duplicate
+  // anything the snapshot holds, since every snapshot message sits at or
+  // below its throughSeq by construction.
+  // The merge is only safe against a VALID throughSeq. Without one there is
+  // no mark to compare against: treating it as -1 would re-append every
+  // cached message on top of the snapshot and duplicate the transcript, so a
+  // snapshot with no usable throughSeq replaces the entry wholesale instead.
+  const prev = Number.isFinite(throughSeq) ? ctx.state.threadCache[threadId] : undefined
+  let mergedSeq = nextSeq
+  if (prev) {
+    for (const m of prev.messages) {
+      if (!m || typeof m !== "object") continue
+      const s = (m as { seq?: unknown }).seq
+      if (typeof s === "number" && Number.isFinite(s) && s > nextSeq) {
+        list.push(m)
+        if (s > mergedSeq) mergedSeq = s
+      }
+    }
+  }
   ctx.state.threadCache[threadId] = {
     messages: list,
-    throughSeq: Number.isFinite(throughSeq) ? (throughSeq as number) : -1,
+    throughSeq: mergedSeq,
   }
 }
 

@@ -56,6 +56,58 @@ describe("threadCache", () => {
       expect(get(ctx, "a")!.messages).toHaveLength(1)
     })
 
+    it("keeps live messages newer than a stale re-paint snapshot", () => {
+      const { ctx } = makeCtx()
+      put(ctx, "a", [{ seq: 1, text: "q" }, { seq: 2, text: "a1" }], 2)
+      appendMessage(ctx, "a", { seq: 3, text: "a2" })
+      // The re-paint snapshot was built before the turn completed, so it
+      // lags the cache; it arrives AFTER the live done frame (the server
+      // awaits the snapshot without the subscribe mutex while the live
+      // forwarder keeps streaming). Wholesale replace would drop the
+      // just-finished answer from the cache.
+      put(ctx, "a", [{ seq: 1, text: "q" }, { seq: 2, text: "a1" }], 2)
+      expect(get(ctx, "a")).toEqual({
+        messages: [
+          { seq: 1, text: "q" },
+          { seq: 2, text: "a1" },
+          { seq: 3, text: "a2" },
+        ],
+        throughSeq: 3,
+      })
+    })
+
+    it("does not duplicate when the re-paint snapshot already covers the live message", () => {
+      const { ctx } = makeCtx()
+      put(ctx, "a", [{ seq: 1, text: "q" }, { seq: 2, text: "a1" }], 2)
+      appendMessage(ctx, "a", { seq: 3, text: "a2" })
+      // Fresh snapshot built after the turn completed: it already holds
+      // the message, so the merge must not append it a second time.
+      put(ctx, "a", [{ seq: 1, text: "q" }, { seq: 2, text: "a1" }, { seq: 3, text: "a2" }], 3)
+      expect(get(ctx, "a")).toEqual({
+        messages: [
+          { seq: 1, text: "q" },
+          { seq: 2, text: "a1" },
+          { seq: 3, text: "a2" },
+        ],
+        throughSeq: 3,
+      })
+    })
+
+    it("replaces wholesale when a snapshot carries no usable throughSeq", () => {
+      const { ctx } = makeCtx()
+      put(ctx, "a", [{ seq: 1, text: "q" }, { seq: 2, text: "a1" }], 2)
+      // No throughSeq means no mark to merge against. Treating it as -1
+      // would re-append every cached message on top of the snapshot.
+      put(ctx, "a", [{ seq: 1, text: "q" }, { seq: 2, text: "a1" }], undefined)
+      expect(get(ctx, "a")).toEqual({
+        messages: [
+          { seq: 1, text: "q" },
+          { seq: 2, text: "a1" },
+        ],
+        throughSeq: -1,
+      })
+    })
+
     it("defaults a non-finite throughSeq to -1 and a non-array payload to []", () => {
       const { ctx } = makeCtx()
       put(ctx, "a", "not-an-array", undefined)
