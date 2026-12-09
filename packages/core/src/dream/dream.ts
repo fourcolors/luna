@@ -20,6 +20,7 @@ import {
 } from "./skill-chip.js"
 import type { DreamOp, DreamOpKind, DreamSkillSummary } from "./types.js"
 import { DREAM_OP_TRAITS } from "./types.js"
+import { BELIEF_KIND } from "../beliefs/types.js"
 
 const OP_KINDS = Object.keys(DREAM_OP_TRAITS) as ReadonlyArray<DreamOpKind>
 
@@ -135,6 +136,25 @@ export const applyOps = (
         // the Phase 3 survey gate, so hold it as proposed instead of
         // materializing it.
         if (op.kind === "memory_dedup" && op.after !== null) {
+          yield* store.record({
+            dreamId, at: now, op: op.kind, targetId: op.targetId,
+            before: op.before, after: op.after, rationale: op.rationale,
+            status: "proposed", appliedAt: null,
+          })
+          continue
+        }
+        // Scope guard: gatherInputs only ever feeds the reasoner
+        // operator-namespace memories, so a dedup target outside that
+        // namespace was never shown to the model and cannot be a verified
+        // duplicate. Belief records are excluded too: deleting one would
+        // bypass the survey gate that protects beliefs. Hold both as
+        // proposed instead of materializing the delete. A missing target
+        // keeps the pinned idempotent-delete contract (recorded applied).
+        if (
+          op.kind === "memory_dedup" &&
+          liveTarget !== null &&
+          (liveTarget.namespace !== "operator" || liveTarget.kind === BELIEF_KIND)
+        ) {
           yield* store.record({
             dreamId, at: now, op: op.kind, targetId: op.targetId,
             before: op.before, after: op.after, rationale: op.rationale,
