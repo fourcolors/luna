@@ -881,8 +881,12 @@ TimeoutStartSec=12min
 EOF
 }
 
+# The alert unit runs the DURABLE pager copy (durable_pager_path), never the
+# engine's own luna-pager: the pager must survive the very engine corruption
+# it exists to report. `current` is kept in the signature so both renderers
+# stay call-compatible.
 desired_guardian_alert() {
-  local profile="$1" current="$2"
+  local profile="$1"
   local luna_home="${LUNA_HOME:-${HOME:-/root}/.luna}"
   cat <<EOF
 [Unit]
@@ -891,7 +895,7 @@ Description=Luna guardian failure pager ($profile)
 Type=oneshot
 Environment=LUNA_HOME=$luna_home
 EnvironmentFile=-$luna_home/pager.env
-ExecStart=$current/luna-pager luna-guardian-$profile
+ExecStart=$(durable_pager_path "$profile") luna-guardian-$profile
 EOF
 }
 
@@ -946,6 +950,9 @@ control_plane_units_current() {
      "$(desired_guardian_alert "$profile" "$current")" ]] || return 1
   [[ "$(cat "$SYSTEMD_DIR/luna-guardian-$profile.timer" 2>/dev/null)" == \
      "$(desired_guardian_timer "$profile" "$interval")" ]] || return 1
+  # The alert unit's ExecStart target is part of the control plane: a missing
+  # or empty durable pager is drift, repaired by render_control_plane.
+  durable_pager_present "$profile"
 }
 
 # control_plane_loaded_current <profile> — systemd's LOADED definitions are not
@@ -1044,8 +1051,11 @@ render_control_plane() {
   local guardian_alert="$SYSTEMD_DIR/luna-guardian-alert-$profile.service"
   local legacy_service="$SYSTEMD_DIR/luna-autodeploy-$profile.service"
   local legacy_removed=false
-  [[ -x "$current/luna-guardian" && -x "$current/luna-pager" ]] ||
+  engine_intact "$current" ||
     luna_die "guardian engine is incomplete: $current"
+  # Before the unit writes, so the alert unit never names a pager that is not
+  # there yet. Only ever sourced from an engine that just passed engine_intact.
+  refresh_durable_pager "$profile" "$current"
   # Desired-vs-actual: write (and later reload) ONLY the units that differ. A
   # fully converged render writes nothing and reloads nothing. Ordering is the
   # phase-2 transactional handoff, unchanged: prove the guardian first, then
@@ -1102,6 +1112,89 @@ render_control_plane() {
     luna_die "guardian handoff verification failed; inspect guardian and legacy timer state"
 }
 
+# ── engine integrity and the durable pager ───────────────────────────────────
+# A power loss one second after a publish once left an engine dir whose
+# renames and .complete marker survived but whose every file was 0 bytes
+# (ext4 delayed allocation). `-f .complete` and `-x` (an empty file with mode
+# +x passes -x) both read that pin as healthy, so nothing ever re-published
+# it. engine_intact is the one completeness predicate every decision point
+# uses instead.
+ENGINE_REQUIRED_FILES="luna-guardian luna-autodeploy luna-update-server luna-server-install luna-doctor luna-pager deploy-cli"
+
+# engine_defect <dir> - prints the first required engine file that is missing,
+# empty, or not executable (lib/*.sh: missing or empty) and returns 0; returns
+# 1 when every required file is present and non-empty. Ignores .complete.
+engine_defect() {
+  local dir="$1" f found=false
+  for f in $ENGINE_REQUIRED_FILES; do
+    if [[ ! -s "$dir/$f" || ! -x "$dir/$f" ]]; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  # An unmatched glob stays literal and fails -s, so an empty lib/ is a defect.
+  for f in "$dir/lib/"*.sh; do
+    if [[ ! -s "$f" ]]; then
+      printf '%s\n' "lib/${f##*/}"
+      return 0
+    fi
+    found=true
+  done
+  [[ "$found" == true ]] || { printf 'lib/*.sh\n'; return 0; }
+  return 1
+}
+
+# engine_intact <dir> - true only for a published engine (.complete) whose
+# required files are all present, non-empty, and executable.
+engine_intact() {
+  [[ -f "$1/.complete" ]] || return 1
+  ! engine_defect "$1" >/dev/null
+}
+
+# The failure pager lives OUTSIDE every engine dir so the alert unit keeps
+# working when the engine it reports on is corrupt.
+durable_pager_path() { printf '%s/pager-%s/luna-pager' "$PIN_BASE" "$1"; }
+
+# durable_pager_present <profile> - pure read: the durable pager exists, is
+# non-empty, and is executable.
+durable_pager_present() {
+  local pager
+  pager="$(durable_pager_path "$1")"
+  [[ -s "$pager" && -x "$pager" ]]
+}
+
+# refresh_durable_pager <profile> <engine> - copy the engine's luna-pager to the
+# durable path, only when it differs or the durable copy is unusable. Callers
+# MUST have proven engine_intact "<engine>" first, so an empty pager can never
+# overwrite a good one. Atomic and durable: temp name in the same dir, verify,
+# sync, rename, sync.
+refresh_durable_pager() {
+  local profile="$1" src="$2/luna-pager" dst tmp
+  dst="$(durable_pager_path "$profile")"
+  if durable_pager_present "$profile" && [[ "$(cat "$dst" 2>/dev/null)" == "$(cat "$src")" ]]; then
+    return 0
+  fi
+  tmp="$dst.tmp.$$"
+  mkdir -p "${dst%/*}" || luna_die "control plane: cannot create ${dst%/*}"
+  if ! cp "$src" "$tmp" || ! chmod +x "$tmp"; then
+    rm -f "$tmp" 2>/dev/null || true
+    luna_die "control plane: cannot write $dst"
+  fi
+  if [[ ! -s "$tmp" ]]; then
+    rm -f "$tmp" 2>/dev/null || true
+    luna_die "POSTCONDITION: durable pager copy $tmp is empty"
+  fi
+  sync
+  if ! mv "$tmp" "$dst"; then
+    rm -f "$tmp" 2>/dev/null || true
+    luna_die "control plane: cannot write $dst"
+  fi
+  sync
+  durable_pager_present "$profile" && [[ "$(cat "$dst" 2>/dev/null)" == "$(cat "$src")" ]] ||
+    luna_die "POSTCONDITION: durable pager $dst does not match the engine's luna-pager after write"
+  luna_warn "control plane: updated durable pager ${dst#"$PIN_BASE"/}"
+}
+
 # publish_abort <tmp> <lock> <message...> - the single path out of
 # publish_engine's critical section for every EXPLICIT failure (the ERR trap
 # set inside publish_engine covers the IMPLICIT set -e failures the same
@@ -1117,8 +1210,8 @@ publish_engine() {
   local root="$1" sha="$2" pin="$3"
   local lock="$PIN_BASE/.engine-$sha.lock"
   local tmp="$pin.tmp.$$" attempt owner deploy_cli_version bun_bin version_err
-  local container_root container_out
-  [[ -f "$pin/.complete" ]] && return 0
+  local container_root container_out defect
+  engine_intact "$pin" && return 0
 
   # 600 attempts * 0.1s = 60s: the critical section now runs a `bun build
   # --compile` (docs/deploy-binary.md), so a contender must be able to outwait
@@ -1136,8 +1229,15 @@ publish_engine() {
         continue
       fi
       rm -rf "$tmp"
-      [[ ! -e "$pin" || -f "$pin/.complete" ]] || rm -rf "$pin"
-      if [[ ! -f "$pin/.complete" ]]; then
+      # A pin that is not intact (no .complete, OR .complete with missing or
+      # empty files after a crash) is not published: remove and re-publish.
+      if [[ -e "$pin" ]] && ! engine_intact "$pin"; then
+        if [[ -f "$pin/.complete" ]]; then
+          luna_warn "engine $pin has .complete but is not intact (missing or empty $(engine_defect "$pin" || true)); re-publishing"
+        fi
+        rm -rf "$pin"
+      fi
+      if ! engine_intact "$pin"; then
         # ERR, not EXIT: the caller already holds an EXIT/INT/TERM trap for
         # the update lock (acquire_guardian_update_lock) that a second `trap
         # ... EXIT` here would silently replace. `luna_die` calls `exit`,
@@ -1230,7 +1330,19 @@ publish_engine() {
           publish_abort "$tmp" "$lock" "POSTCONDITION: freshly built deploy-cli --version produced no output${version_err:+ ($version_err)}"
         fi
         rm -f "$tmp/.version-stderr"
-        touch "$tmp/.complete"; mv "$tmp" "$pin"
+        # POSTCONDITION: every required file has real bytes before the pin is
+        # marked complete (bash -n passes an empty script, chmod +x an empty
+        # file). Then make the bytes durable BEFORE .complete can claim them,
+        # and the marker durable before the rename publishes it: without these
+        # syncs a power loss can persist the renames but not the data.
+        if defect="$(engine_defect "$tmp")"; then
+          publish_abort "$tmp" "$lock" "POSTCONDITION: staged engine file $defect is missing or empty; refusing to publish $pin"
+        fi
+        sync
+        touch "$tmp/.complete"
+        sync
+        mv "$tmp" "$pin"
+        sync
         # Clear the trap: traps are process-global, not function-scoped, so
         # a stale one would fire on unrelated failures for the rest of this
         # process's life.
@@ -1239,7 +1351,7 @@ publish_engine() {
       rm -rf "$lock"
       return 0
     fi
-    [[ -f "$pin/.complete" ]] && return 0
+    engine_intact "$pin" && return 0
     owner="$(cat "$lock/pid" 2>/dev/null || true)"
     if [[ ! "$owner" =~ ^[0-9]+$ ]] || ! kill -0 "$owner" 2>/dev/null; then
       rm -rf "$lock"
@@ -1339,14 +1451,15 @@ install_guardian() {
   pin="$PIN_BASE/engine@$sha"; current="$PIN_BASE/current-$profile"
   # CONVERGED FAST-PATH (pure reads, so no lock is needed; a stale read
   # worst-cases as one skipped tick and mutates nothing): when the pin already
-  # resolves to this exact engine, the engine is COMPLETE (the same -x checks
-  # render_control_plane would die on — a pin that lost luna-pager must not
-  # read as converged silence), and the control plane is byte-current with no
-  # stale loaded definitions, there is nothing to install — return silently
-  # after converging the durable interval record. The converged install
-  # performs no lock, no probe, no publish, no flip, no render, and no prune.
-  if [[ "$(installed_engine_sha "$profile" 2>/dev/null || true)" == "$sha" && -f "$pin/.complete" &&
-        -x "$current/luna-guardian" && -x "$current/luna-pager" ]] &&
+  # resolves to this exact engine, the engine is INTACT (engine_intact, the
+  # same check render_control_plane would die on: a pin that lost luna-pager,
+  # or whose files a crash left 0 bytes, must not read as converged silence),
+  # and the control plane is byte-current with no stale loaded definitions,
+  # there is nothing to install: return silently after converging the durable
+  # interval record. The converged install performs no lock, no probe, no
+  # publish, no flip, no render, and no prune.
+  if [[ "$(installed_engine_sha "$profile" 2>/dev/null || true)" == "$sha" ]] &&
+     engine_intact "$pin" && engine_intact "$current" &&
      guardian_control_plane_adopted "$profile" &&
      control_plane_units_current "$profile" "$interval" "$current" &&
      control_plane_loaded_current "$profile"; then
@@ -1365,7 +1478,7 @@ install_guardian() {
     luna_warn "DEFERRED: runtime does not prove checkout HEAD for profile '$profile'; guardian pin unchanged"
     return 10
   fi
-  if [[ ! -f "$pin/.complete" ]]; then
+  if ! engine_intact "$pin"; then
     # bun is a precondition S21 added: publish_engine now compiles
     # apps/deploy-cli through the runtime's own bun (docs/deploy-binary.md) -
     # the container's bun for an incus profile, the publishing host's own
@@ -1394,6 +1507,8 @@ install_guardian() {
   publish_engine "$root" "$sha" "$pin"
   [[ -f "$pin/.complete" ]] ||
     luna_die "POSTCONDITION: published engine $pin is missing its .complete marker"
+  engine_intact "$pin" ||
+    luna_die "POSTCONDITION: published engine $pin is not intact (missing or empty $(engine_defect "$pin" || true))"
   # luna_atomic_replace is load-bearing: an `mv` onto an existing
   # symlink-to-directory without GNU `-T` dereferences the destination and
   # drops the new link *inside* the old engine instead of replacing it, so the
