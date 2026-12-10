@@ -674,25 +674,8 @@
        that can show two glyphs at once (redock on a pinned floater). */
     #title-bar .bar-end { gap: 8px; }
 
-    /* Watercolor scrollbar styling — applied to every scrolling container in
-       the moon. `width` covers vertical, `height` covers horizontal. The
-       chat-messages / tool-card / assistant-pre siblings of this rule moved
-       to src/chat/message-list.css (stack23 S15) - this composer-only copy
-       keeps identical declarations so both look the same. */
-    .chat-input::-webkit-scrollbar {
-      width: 6px;
-      height: 6px;
-    }
-    .chat-input::-webkit-scrollbar-track {
-      background: transparent;
-    }
-    .chat-input::-webkit-scrollbar-thumb {
-      background: var(--ink-faint);
-      border-radius: 3px;
-    }
-    .chat-input::-webkit-scrollbar-thumb:hover {
-      background: var(--ink-soft);
-    }
+    /* Scrollbars: the shared ink-wash bar in vendor/moon-theme.css styles
+       every scroll container, including the composer (.chat-input). */
 
     /* (Mouse/scroll focus-ring suppression now lives in vendor/moon-theme.css:
        the global `:focus:not(:focus-visible)` rule kills the UA ring on these
@@ -934,8 +917,6 @@
       max-height: 240px;
       overflow-y: auto;
     }
-    .user-ask-body::-webkit-scrollbar { width: 6px; }
-    .user-ask-body::-webkit-scrollbar-thumb { background: var(--ink-faint); border-radius: 3px; }
     .user-ask-item { display: flex; flex-direction: column; gap: 6px; }
     .user-ask-prompt {
       font-weight: 500;
@@ -1378,8 +1359,6 @@
       display: flex; flex-direction: column; gap: 3px;
       padding: 6px 8px 12px;
     }
-    .thread-drawer-list::-webkit-scrollbar { width: 6px; }
-    .thread-drawer-list::-webkit-scrollbar-thumb { background: var(--ink-faint); border-radius: 3px; }
     .thread-row {
       display: flex; align-items: center; gap: 8px;
       padding: 7px 9px 7px 6px; border-radius: 9px;
@@ -1849,8 +1828,6 @@
       flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
       padding: 10px 12px;
     }
-    .artifacts-panel-body::-webkit-scrollbar { width: 6px; }
-    .artifacts-panel-body::-webkit-scrollbar-thumb { background: var(--ink-faint); border-radius: 3px; }
     .artifacts-section-label {
       font-size: 0.66rem; font-weight: 600; text-transform: uppercase;
       letter-spacing: 0.07em; color: var(--ink-soft); margin: 0 0 4px;
@@ -1912,8 +1889,6 @@
     .artifacts-preview-body {
       flex: 1; overflow: auto; padding: 8px 10px;
     }
-    .artifacts-preview-body::-webkit-scrollbar { width: 5px; }
-    .artifacts-preview-body::-webkit-scrollbar-thumb { background: var(--ink-faint); border-radius: 3px; }
     .artifacts-preview-body pre {
       margin: 0; white-space: pre-wrap; word-break: break-word;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -1985,8 +1960,6 @@
       overflow-y: auto;
     }
     .fork-tray[hidden] { display: none; }
-    .fork-tray::-webkit-scrollbar { width: 6px; }
-    .fork-tray::-webkit-scrollbar-thumb { background: var(--ink-faint); border-radius: 3px; }
     .fork-tray-head {
       display: flex; justify-content: space-between; margin: 0 4px;
       font-size: 11px; letter-spacing: .06em; text-transform: uppercase;

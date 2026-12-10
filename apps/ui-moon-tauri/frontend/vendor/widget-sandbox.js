@@ -80,12 +80,56 @@
     "});" +
     "})();<\/script>"
 
+  // Luna's ink-wash scrollbar, injected into EVERY cage. The iframe is an opaque
+  // origin, so vendor/moon-theme.css (where the app-wide rule lives) cannot
+  // reach it, and agent-authored widgets would otherwise get the stock grey
+  // WebKit bar. Colour resolves, in order: a host-provided --luna-scrollbar-*
+  // value (plain widgets / HTML previews, set at build time via opts), then the
+  // SEP-1865 --color-text-* variables the THEME_SHIM mirrors live into MCP apps,
+  // then a neutral grey that reads on light and dark. The bare
+  // ::-webkit-scrollbar selector is lowest-specificity and comes BEFORE the
+  // author's HTML, so a widget that styles its own scrollbar still wins.
+  // Style only: no script, no url(), nothing the CSP has to allow beyond the
+  // existing style-src 'unsafe-inline'.
+  var SCROLLBAR_CSS =
+    "::-webkit-scrollbar{width:8px;height:8px}" +
+    "::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}" +
+    "::-webkit-scrollbar-thumb{" +
+    "background-color:var(--luna-scrollbar-thumb,var(--color-text-tertiary,rgba(128,128,128,.35)));" +
+    "background-clip:padding-box;border:1px solid transparent;border-radius:999px}" +
+    "::-webkit-scrollbar-thumb:hover,::-webkit-scrollbar-thumb:active{" +
+    "background-color:var(--luna-scrollbar-thumb-hover,var(--color-text-secondary,rgba(128,128,128,.6)))}"
+
+  // A colour value is interpolated into a <style> tag, so accept only the
+  // characters a CSS colour can contain (hex, rgb()/rgba()/hsl()/color-mix()
+  // with numbers, %, commas, dots, spaces). Anything else is dropped, which
+  // closes off breaking out of the declaration or the tag.
+  function safeColor(v) {
+    if (typeof v !== "string") return ""
+    var t = v.trim()
+    if (!t || t.length > 120 || !/^[#a-zA-Z0-9(),.%\s-]+$/.test(t)) return ""
+    return t
+  }
+
+  /** <style> for the cage head. `opts.scrollbar` = { thumb, thumbHover }. */
+  function baseStyle(opts) {
+    var sb = opts && opts.scrollbar
+    var vars = ""
+    if (sb && typeof sb === "object") {
+      var thumb = safeColor(sb.thumb)
+      var hover = safeColor(sb.thumbHover)
+      if (thumb) vars += "--luna-scrollbar-thumb:" + thumb + ";"
+      if (hover) vars += "--luna-scrollbar-thumb-hover:" + hover + ";"
+    }
+    return "<style>" + (vars ? ":root{" + vars + "}" : "") + SCROLLBAR_CSS + "</style>"
+  }
+
   /**
    * Assemble the full srcdoc string for a widget artifact: strict CSP meta +
    * the luna bridge shim + the agent-authored HTML body. The host sets this as
    * the iframe's `srcdoc` with `sandbox="allow-scripts"` (no allow-same-origin).
    */
-  function buildSrcdoc(html) {
+  function buildSrcdoc(html, opts) {
     var body = typeof html === "string" ? html : ""
     return (
       "<!doctype html><html><head>" +
@@ -93,6 +137,7 @@
       '<meta http-equiv="Content-Security-Policy" content="' +
       CSP +
       '">' +
+      baseStyle(opts) +
       "</head><body>" +
       BRIDGE_SHIM +
       body +
@@ -109,7 +154,7 @@
    * cap-gated door it was never granted. Used for STATIC / external apps that
    * ship a spec-compliant protocol client of their own.
    */
-  function buildMcpSrcdoc(html) {
+  function buildMcpSrcdoc(html, opts) {
     var body = typeof html === "string" ? html : ""
     return (
       "<!doctype html><html><head>" +
@@ -117,6 +162,7 @@
       '<meta http-equiv="Content-Security-Policy" content="' +
       CSP +
       '">' +
+      baseStyle(opts) +
       "</head><body>" +
       THEME_SHIM +
       body +
@@ -161,7 +207,7 @@
    * Distinct from buildMcpSrcdoc on purpose: external apps bring their own
    * protocol client and must NOT get a second one injected.
    */
-  function buildGeneratedAppSrcdoc(html) {
+  function buildGeneratedAppSrcdoc(html, opts) {
     var body = typeof html === "string" ? html : ""
     return (
       "<!doctype html><html><head>" +
@@ -169,6 +215,7 @@
       '<meta http-equiv="Content-Security-Policy" content="' +
       CSP +
       '">' +
+      baseStyle(opts) +
       "</head><body>" +
       THEME_SHIM +
       MCP_CLIENT_SHIM +
@@ -202,5 +249,6 @@
     subscribeAllowed: subscribeAllowed,
     SANDBOX_ATTR: SANDBOX_ATTR,
     CSP: CSP,
+    SCROLLBAR_CSS: SCROLLBAR_CSS,
   }
 })(typeof globalThis !== "undefined" ? globalThis : this)
