@@ -67,26 +67,59 @@ export const loadMainMemory = (
   return capContent(raw)
 }
 
-/** Visible for tests. */
-export const capContent = (raw: string): string => {
-  const lines = raw.split(/\r?\n/)
-  const lineCapped = lines.slice(0, MAIN_MEMORY_CAP_LINES).join("\n")
-  if (Buffer.byteLength(lineCapped, "utf8") <= MAIN_MEMORY_CAP_BYTES) {
-    return lineCapped
-  }
-  // Binary-search the largest line prefix that fits the byte cap.
+/** Bytes held back for the truncation notice when the file is over a cap. */
+const TRUNCATION_NOTICE_RESERVE_BYTES = 512
+
+/**
+ * Largest line prefix of `lines` within `maxLines` and `maxBytes`.
+ * Binary search, because single lines can be huge.
+ */
+const fitPrefix = (
+  lines: ReadonlyArray<string>,
+  maxLines: number,
+  maxBytes: number,
+): number => {
   let lo = 0
-  let hi = lines.length
+  let hi = Math.min(lines.length, maxLines)
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1
-    const candidate = lines.slice(0, mid).join("\n")
-    if (Buffer.byteLength(candidate, "utf8") <= MAIN_MEMORY_CAP_BYTES) {
+    if (Buffer.byteLength(lines.slice(0, mid).join("\n"), "utf8") <= maxBytes) {
       lo = mid
     } else {
       hi = mid - 1
     }
   }
-  return lines.slice(0, lo).join("\n")
+  return lo
+}
+
+/**
+ * Visible for tests.
+ *
+ * The file is append-only, so its newest entries are at the end. When it is
+ * over a cap we keep the head (as before) but end with a notice that names how
+ * much was hidden. Before this notice existed the cut was silent, and months
+ * of newer observations never reached the prompt without anyone noticing.
+ * The notice fits inside both caps.
+ */
+export const capContent = (raw: string): string => {
+  const lines = raw.split(/\r?\n/)
+  const totalBytes = Buffer.byteLength(raw, "utf8")
+  if (lines.length <= MAIN_MEMORY_CAP_LINES && totalBytes <= MAIN_MEMORY_CAP_BYTES) {
+    return lines.join("\n")
+  }
+  const kept = fitPrefix(
+    lines,
+    MAIN_MEMORY_CAP_LINES - 2,
+    MAIN_MEMORY_CAP_BYTES - TRUNCATION_NOTICE_RESERVE_BYTES,
+  )
+  const keptText = lines.slice(0, kept).join("\n")
+  const notice =
+    `> WARNING: MEMORY.md is over its cap (${MAIN_MEMORY_CAP_LINES} lines / ` +
+    `${MAIN_MEMORY_CAP_BYTES / 1024} KB). Showing ${kept} of ${lines.length} lines ` +
+    `(${Math.round(Buffer.byteLength(keptText, "utf8") / 1024)} of ` +
+    `${Math.round(totalBytes / 1024)} KB). The newest entries are hidden. ` +
+    `Run the reflector pass now to compress the file under the cap.`
+  return `${keptText}\n\n${notice}`
 }
 
 /**
