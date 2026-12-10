@@ -602,6 +602,14 @@ export const ConnectorServiceLayer = (
             )
           }
           const clientSecret = oauthEnv(auth.clientSecretEnvVar)
+          // One-shot claim, BEFORE the awaited exchange: duplicate
+          // connector-oauth-code frames run concurrently (detached fork per
+          // WS message), so deleting only after the exchange let both calls
+          // pass the state check and redeem the same code; the loser's
+          // minted refresh token was then dropped unrevoked. The code is
+          // single-use at the provider, so a failed exchange consumes the
+          // pending grant either way.
+          pendingAuths.delete(input.pendingId)
           const tokens = yield* oauth.client
             .exchange({
               tokenEndpoint: auth.tokenEndpoint,
@@ -620,8 +628,6 @@ export const ConnectorServiceLayer = (
                   }),
               ),
             )
-          // One-shot: the code is consumed whatever happens next.
-          pendingAuths.delete(input.pendingId)
           if (tokens.refreshToken === undefined) {
             return yield* Effect.fail(
               new ConnectorError({
