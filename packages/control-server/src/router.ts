@@ -195,9 +195,14 @@ export const createAppRouter = (buildSha: string = "unknown") =>
       try {
         const controller = new AbortController()
         const timer = setTimeout(() => controller.abort(), 15_000)
-        let res: Response
+        let releases: Array<{
+          tag_name: string
+          body: string | null
+          draft: boolean
+          prerelease: boolean
+        }>
         try {
-          res = await fetch(
+          const res = await fetch(
             "https://api.github.com/repos/fourcolors/luna/releases?per_page=20",
             {
               signal: controller.signal,
@@ -207,18 +212,15 @@ export const createAppRouter = (buildSha: string = "unknown") =>
               },
             },
           )
+          if (!res.ok) {
+            throw new Error(`GitHub API returned ${res.status}`)
+          }
+          // The timer stays armed through the body read: clearing it once
+          // headers arrive would let a stalled body hang the query forever.
+          releases = (await res.json()) as typeof releases
         } finally {
           clearTimeout(timer)
         }
-        if (!res.ok) {
-          throw new Error(`GitHub API returned ${res.status}`)
-        }
-        const releases = (await res.json()) as Array<{
-          tag_name: string
-          body: string | null
-          draft: boolean
-          prerelease: boolean
-        }>
         const serverReleases = releases.filter(
           (r) =>
             r.tag_name.startsWith("server-v") &&
@@ -277,10 +279,15 @@ export const createAppRouter = (buildSha: string = "unknown") =>
         // Resolve the target tag: explicit input, or the latest release.
         let tag = input.tag
         if (tag === undefined) {
+          // Same 15s bound as checkServerUpdate above, armed through the
+          // body read: a stalled GitHub API must not hang the mutation.
+          const controller = new AbortController()
+          const timer = setTimeout(() => controller.abort(), 15_000)
           try {
             const res = await fetch(
               "https://api.github.com/repos/fourcolors/luna/releases?per_page=20",
               {
+                signal: controller.signal,
                 headers: {
                   Accept: "application/vnd.github+json",
                   "User-Agent": "luna-control-server",
@@ -307,6 +314,8 @@ export const createAppRouter = (buildSha: string = "unknown") =>
               ok: false as const,
               message: `could not resolve latest server release: ${msg}`,
             }
+          } finally {
+            clearTimeout(timer)
           }
         }
 

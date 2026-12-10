@@ -253,6 +253,31 @@ describe("control.checkServerUpdate", () => {
     expect(result.error).toContain("network down")
   })
 
+  it("times out a stalled response body, not just stalled headers", async () => {
+    vi.useFakeTimers()
+    let signal: AbortSignal | undefined
+    globalThis.fetch = vi.fn((_url: unknown, init?: RequestInit) => {
+      signal = init?.signal ?? undefined
+      return Promise.resolve({
+        ok: true,
+        json: () =>
+          new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(new Error("aborted")))
+          }),
+      })
+    }) as typeof fetch
+    try {
+      const pending = caller.control.checkServerUpdate()
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(signal?.aborted).toBe(true)
+      const result = await pending
+      expect(result.latest).toBeNull()
+      expect(result.error).toContain("aborted")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("ignores draft and prerelease server tags", async () => {
     globalThis.fetch = vi.fn(async () =>
       new Response(
@@ -270,6 +295,30 @@ describe("control.checkServerUpdate", () => {
 })
 
 describe("control.updateServer", () => {
+  it("times out the latest-release fetch instead of hanging on a stalled GitHub API", async () => {
+    const originalFetch = globalThis.fetch
+    vi.useFakeTimers()
+    let signal: AbortSignal | undefined
+    globalThis.fetch = vi.fn((_url: unknown, init?: RequestInit) => {
+      signal = init?.signal ?? undefined
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")))
+      })
+    }) as typeof fetch
+    try {
+      const pending = caller.control.updateServer({})
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(signal?.aborted).toBe(true)
+      await expect(pending).resolves.toMatchObject({
+        ok: false,
+        message: expect.stringContaining("aborted"),
+      })
+    } finally {
+      globalThis.fetch = originalFetch
+      vi.useRealTimers()
+    }
+  })
+
   it("refuses malformed tags", async () => {
     const result = await caller.control.updateServer({ tag: "not-a-version" })
     expect(result.ok).toBe(false)
