@@ -105,7 +105,13 @@ export interface SessionStoreApi {
   }) => Effect.Effect<StoredMessage, IntegrityError>
   readonly readMessages: (
     sessionId: string,
-    opts?: { readonly limit?: number },
+    /**
+     * `limit`: return only the most recent N rows (seq order preserved).
+     * `transcriptOnly`: with a limit, count only top-level user/assistant
+     * rows (the only kinds a transcript renders), so high-volume rows such
+     * as `stream_event` cannot push real history out of the window.
+     */
+    opts?: { readonly limit?: number; readonly transcriptOnly?: boolean },
   ) => Stream.Stream<StoredMessage, IntegrityError>
   readonly readFirstUserMessage: (
     sessionId: string,
@@ -297,7 +303,7 @@ export class SessionStore extends Context.Service<SessionStore, SessionStoreApi>
        */
       const readMessages = (
         sessionId: string,
-        opts?: { readonly limit?: number },
+        opts?: { readonly limit?: number; readonly transcriptOnly?: boolean },
       ): Stream.Stream<StoredMessage, IntegrityError> =>
         Stream.unwrap(
           Ref.get(ref).pipe(
@@ -313,10 +319,18 @@ export class SessionStore extends Context.Service<SessionStore, SessionStoreApi>
                 )
               }
               const limit = opts?.limit
-              const bounded =
-                limit !== undefined && limit >= 0 && limit < msgs.length
-                  ? msgs.slice(msgs.length - limit)
+              if (limit === undefined || limit < 0) return Stream.fromIterable(msgs)
+              // Mirrors the SQLite backend's transcript-only window.
+              const pool =
+                opts?.transcriptOnly === true
+                  ? msgs.filter(
+                      (m) =>
+                        m.parentId == null &&
+                        (m.kind === "user" || m.kind === "assistant"),
+                    )
                   : msgs
+              const bounded =
+                limit < pool.length ? pool.slice(pool.length - limit) : pool
               return Stream.fromIterable(bounded)
             }),
           ),

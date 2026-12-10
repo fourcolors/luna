@@ -502,4 +502,36 @@ describe("SessionStore (in-memory)", () => {
     expect(ids.all).toEqual(["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9"])
     expect(ids.bounded).toEqual(["m7", "m8", "m9"])
   })
+
+  // Mirrors the SQLite regression test: deltas must not crowd history out.
+  it("readMessages with { limit, transcriptOnly } counts only top-level user/assistant rows", async () => {
+    const ids = await program(
+      Effect.gen(function* () {
+        const store = yield* SessionStore
+        yield* store.create({ id: "noisy", options: { model: "m" }, createdAt: 0 })
+        let ts = 0
+        const add = (messageId: string, kind: "user" | "assistant" | "stream_event" | "system", parentId: string | null = null) =>
+          store.appendMessage({
+            sessionId: "noisy",
+            messageId,
+            ts: ts++,
+            parentId,
+            kind,
+            payload: makeMsg("noisy", messageId),
+          })
+        yield* add("u0", "user")
+        yield* add("a0", "assistant")
+        yield* add("u1", "user")
+        for (let i = 0; i < 20; i++) yield* add(`d${i}`, "stream_event")
+        yield* add("sys", "system")
+        yield* add("sub", "assistant", "toolu_parent")
+        yield* add("a1", "assistant")
+        const transcript = yield* Stream.runCollect(
+          store.readMessages("noisy", { limit: 3, transcriptOnly: true }),
+        )
+        return Array.from(transcript).map((m) => m.id)
+      }),
+    )
+    expect(ids).toEqual(["a0", "u1", "a1"])
+  })
 })
