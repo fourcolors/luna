@@ -23,7 +23,7 @@
  * Helpers cannot auto-register vitest hooks: each suite must wire
  * `afterEach(cleanupTracked)` itself.
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { spawnSync } from "node:child_process"
@@ -112,12 +112,12 @@ case "$cmd" in
   *) exit 0 ;;
 esac
 `)
-  spawnSync("chmod", ["+x", path])
+  chmodSync(path, 0o755) // not a spawned chmod: a failed spawn leaves a 0644 stub bash skips, running the real tool instead
 }
 
 export const writeStub = (path: string, body: string) => {
   writeFileSync(path, body)
-  spawnSync("chmod", ["+x", path])
+  chmodSync(path, 0o755) // not a spawned chmod: a failed spawn leaves a 0644 stub bash skips, running the real tool instead
 }
 
 // LUNA_TEST_FLIP_LIE_GLOB stubs perl's rename(2) the way LUNA_TEST_MV_LIE_GLOB
