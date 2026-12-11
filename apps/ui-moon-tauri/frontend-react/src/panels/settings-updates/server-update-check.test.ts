@@ -85,6 +85,30 @@ describe("checkServerUpdate", () => {
     await expect(checkServerUpdate()).resolves.toBeNull()
   })
 
+  it("times out a stalled GitHub fetch instead of hanging in the checking state", async () => {
+    setServerVersion("server-v0.6.0")
+    vi.useFakeTimers()
+    let signal: AbortSignal | undefined
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: unknown, init?: RequestInit) => {
+        signal = init?.signal ?? undefined
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new Error("aborted")))
+        })
+      }),
+    )
+    try {
+      const pending = checkServerUpdate()
+      const assertion = expect(pending).rejects.toThrow("aborted")
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(signal?.aborted).toBe(true)
+      await assertion
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("returns null when there are no server releases", async () => {
     setServerVersion("server-v0.6.0")
     mockReleases([])
