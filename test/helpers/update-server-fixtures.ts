@@ -11,7 +11,7 @@
  * test/update-server.test.ts 54, its now-imported call sites unchanged) is
  * the proof this stayed outcome-identical.
  */
-import { mkdirSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { spawnSync } from "node:child_process"
 
@@ -186,6 +186,11 @@ exit 0
 `,
   )
 
-  spawnSync("chmod", ["+x", join(bin, "systemctl"), join(bin, "curl"), join(bin, "bun")])
+  // chmodSync, not spawnSync("chmod", ...): a failed spawn (no chmod on a
+  // stubbed/leaked PATH) would leave the stubs 0644, bash PATH search would
+  // skip them, and the script under test would run the host's real
+  // systemctl/curl/bun. Same reasoning as chmodExec in
+  // apps/deploy-cli/test/update/bash-fixtures.ts.
+  for (const name of ["systemctl", "curl", "bun"]) chmodSync(join(bin, name), 0o755)
   return { bin, systemctlLog, curlLog, bunLog }
 }
