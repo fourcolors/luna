@@ -1039,6 +1039,128 @@ describe.skipIf(!hasBunSqlite)("SqliteVectorBackend (bun:sqlite + Stub embedder)
     }
   })
 
+  it("reopen with a partially seeded HNSW graph and no sidecar rebuilds the missing rows", async () => {
+    // Regression test: backfillHnswIfEmpty probed with k=1, so a graph
+    // holding ANY row was treated as populated. On reopen with no
+    // sidecar file (the close-time flush is best-effort), the scope
+    // backfill UPDATEs only scope-less rows; those UPDATEs fire the
+    // HNSW sync trigger and seed the empty graph with just that
+    // subset. The k=1 probe then saw a non-empty graph and skipped
+    // the rebuild, so vec search silently missed every other row.
+    const initMod = await import("../src/backends/vectorlite-init.js")
+    const probe = initMod.initVectorlite()
+    if (!probe.ok) {
+      // eslint-disable-next-line no-console
+      console.log(`[hnsw-partial] skipping — vectorlite unavailable: ${probe.reason}`)
+      return
+    }
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "luna-hnsw-partial-"))
+    const dbPath = path.join(tmp, "vectors.db")
+    try {
+      const layer1 = Layer.provideMerge(
+        SqliteVectorBackend.fromPath(dbPath),
+        Layer.merge(StubEmbedderLayer, LunaSqliteBootstrapLive),
+      )
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const b = yield* SqliteVectorBackend
+            for (const id of ["seed-a", "seed-b"]) {
+              yield* b.put(
+                makeRecord({
+                  id,
+                  namespace: "rs",
+                  kind: "note",
+                  content: { text: `${id} payload keyword echo` },
+                }),
+              )
+            }
+          }),
+        ).pipe(Effect.provide(layer1)),
+      )
+
+      // External writer inserts one scope-less vector row (defaults '').
+      const bunSqlite = (await import("bun:sqlite" as string)) as {
+        Database: new (p: string) => {
+          run: (sql: string) => void
+          query: (sql: string) => {
+            get: (...p: unknown[]) => unknown
+            all: (...p: unknown[]) => unknown[]
+            run: (...p: unknown[]) => { changes: number }
+          }
+          loadExtension: (p: string) => void
+          close: () => void
+        }
+      }
+      const direct = new bunSqlite.Database(dbPath)
+      direct.loadExtension(probe.path)
+      const now = Date.now()
+      direct
+        .query(
+          `INSERT INTO memory_keyed
+             (id, namespace, kind, content_json, schema_version,
+              created_at, updated_at, tags_json)
+           VALUES (?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          "external-1",
+          "rs",
+          "note",
+          JSON.stringify({ text: "external payload keyword echo" }),
+          1,
+          now,
+          now,
+          "[]",
+        )
+      const emb = Buffer.alloc(64 * 4)
+      direct
+        .query(
+          `INSERT INTO memory_vectors
+             (id, namespace, embedding, dimension, text, ts)
+           VALUES (?,?,?,?,?,?)`,
+        )
+        .run("external-1", "rs", emb, 64, "external payload keyword echo", now)
+      direct.close()
+
+      // No sidecar: the graph must be rebuilt from memory_vectors, not
+      // trusted just because the scope backfill seeded part of it.
+      fs.rmSync(`${dbPath}.hnsw.bin`, { force: true })
+      fs.rmSync(`${dbPath}.hnsw.bin.meta.json`, { force: true })
+
+      const layer2 = Layer.provideMerge(
+        SqliteVectorBackend.fromPath(dbPath),
+        Layer.merge(StubEmbedderLayer, LunaSqliteBootstrapLive),
+      )
+      const out = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const b = yield* SqliteVectorBackend
+            const arr = yield* Stream.runCollect(
+              b.search({
+                queryText: "payload keyword echo",
+                namespace: "rs",
+                topK: 10,
+                mode: "vec",
+              }),
+            )
+            return {
+              hnswEnabled: b.hnswEnabled,
+              ids: Array.from(arr).map((h) => h.record.id).sort(),
+            }
+          }),
+        ).pipe(Effect.provide(layer2)),
+      )
+      expect(out.hnswEnabled).toBe(true)
+      expect(out.ids).toEqual(["external-1", "seed-a", "seed-b"])
+    } finally {
+      try {
+        fs.rmSync(tmp, { recursive: true, force: true })
+      } catch {
+        /* ignore */
+      }
+    }
+  })
+
   it("HNSW-era reopen with a failing per-connection extension load still boots (naive fallback)", async () => {
     // vlInit.ok can be true while the per-connection loadExtension() throws
     // (e.g. Homebrew sqlite ABI skew vs the vectorlite prebuilt on macOS).
