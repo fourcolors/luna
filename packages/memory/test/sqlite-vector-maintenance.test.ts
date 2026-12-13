@@ -1186,4 +1186,94 @@ d("sqlite-vector maintenance", () => {
       cleanup()
     }
   })
+
+  it("reembed --limit does not starve behind text-less rows that can never be processed", async () => {
+    // Regression test: the limit used to slice the stale/missing lists
+    // BEFORE classifying rows, so permanently-skipped text-less rows
+    // (keyed-only records are a designed state) consumed the whole
+    // budget on every run and actionable rows sorting after them were
+    // never reached, no matter how often reembed ran at that limit.
+    const { dbPath, cleanup } = await makeOldVectorDb()
+    try {
+      const bunSqlite = (await import("bun:sqlite" as string)) as {
+        Database: new (p: string) => {
+          run: (sql: string) => void
+          query: (sql: string) => {
+            run: (...p: unknown[]) => { changes: number }
+          }
+          close: () => void
+        }
+      }
+      const raw = new bunSqlite.Database(dbPath)
+      try {
+        const insertKeyed = (
+          id: string,
+          namespace: string,
+          content: unknown,
+        ) =>
+          raw
+            .query(
+              `INSERT INTO memory_keyed
+                 (id, namespace, kind, content_json, schema_version, created_at, updated_at, tags_json)
+               VALUES (?,?,?,?,?,?,?,?)`,
+            )
+            .run(id, namespace, "note", JSON.stringify(content), 1, 1, 1, JSON.stringify([]))
+        // Stale (64-dim vs 768-dim embedder) but text-less: sorts first
+        // in the stale phase (namespace aaa < notes) and is always skipped.
+        insertKeyed("stale-textless", "aaa", { note: 1 })
+        raw
+          .query(
+            `INSERT INTO memory_vectors
+               (id, namespace, embedding, dimension, text, ts)
+             VALUES (?,?,?,?,?,?)`,
+          )
+          .run(
+            "stale-textless",
+            "aaa",
+            float32ToBuffer(new Float32Array(64)),
+            64,
+            "",
+            1,
+          )
+        // Keyed-only text-less rows sort before the actionable missing
+        // row in the backfill phase and are always skipped.
+        insertKeyed("missing-textless-1", "aaa", { note: 1 })
+        insertKeyed("missing-textless-2", "aaa", { note: 2 })
+        insertKeyed("missing-text", "zzz", { text: "actionable missing memory" })
+      } finally {
+        raw.close()
+      }
+
+      const dry = await Effect.runPromise(
+        reembedMemoryVectors({
+          dbPath,
+          embedder: activeEmbeddingGemma,
+          limit: 2,
+          dryRun: true,
+        }),
+      )
+      expect(dry.rows.map((row) => `${row.id}:${row.action}`)).toEqual([
+        "stale-textless:skipped",
+        "legacy-1:would-reembed",
+        "missing-textless-1:skipped",
+        "missing-textless-2:skipped",
+        "missing-text:would-reembed",
+      ])
+      expect(dry.skipped).toBe(3)
+
+      const result = await Effect.runPromise(
+        reembedMemoryVectors({
+          dbPath,
+          embedder: activeEmbeddingGemma,
+          limit: 2,
+          dryRun: false,
+        }),
+      )
+      expect(result.reembedded).toBe(1)
+      expect(result.backfilled).toBe(1)
+      expect(result.skipped).toBe(3)
+    } finally {
+      cleanup()
+    }
+  })
 })

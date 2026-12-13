@@ -817,16 +817,20 @@ function backfillMissingVectors(args: {
 > {
   return Effect.gen(function* () {
     const missing = yield* Effect.try({
-      try: () => {
-        const all = selectMissingVectorRows(args.db, args.namespace)
-        return args.limit !== undefined ? all.slice(0, args.limit) : all
-      },
+      try: () => selectMissingVectorRows(args.db, args.namespace),
       catch: (cause) => asError("reembed.backfill.scan", cause),
     })
     const rows: MemoryReembedRow[] = []
     let backfilled = 0
     let skipped = 0
+    // The limit counts actionable rows only. Slicing the scan list
+    // before classifying it let permanently-skipped text-less rows
+    // (keyed-only records are a designed state) consume the whole
+    // budget on every run, starving actionable rows that sort after
+    // them no matter how often reembed ran at that limit.
+    let actionable = 0
     for (const row of missing) {
+      if (args.limit !== undefined && actionable >= args.limit) break
       let content: unknown = null
       try {
         content =
@@ -855,6 +859,7 @@ function backfillMissingVectors(args: {
         })
         continue
       }
+      actionable++
       if (args.dryRun) {
         rows.push({
           id: row.id,
@@ -1088,7 +1093,10 @@ export function reembedMemoryVectors(args: {
               .filter((entry) => entry.audit.stale)
             return {
               scannedRows: rawRows.length,
-              stale: args.limit !== undefined ? stale.slice(0, args.limit) : stale,
+              // Not sliced here: the limit counts actionable rows, and
+              // text-less stale rows are permanent skips that must not
+              // consume it (see backfillMissingVectors).
+              stale,
               staleTotal: stale.length,
             }
           },
@@ -1096,9 +1104,36 @@ export function reembedMemoryVectors(args: {
         })
 
         if (args.dryRun) {
-          // The stale list above is already capped at args.limit, so the
-          // backfill only gets the budget the stale rows did not use:
-          // --limit caps the TOTAL rows processed, not each phase.
+          // --limit caps the TOTAL actionable rows processed across
+          // both phases, not each phase; text-less stale rows are
+          // permanent skips and do not consume it (mirrors the real
+          // run below, so dry-run accounting matches).
+          const staleRows: MemoryReembedRow[] = []
+          let staleActionable = 0
+          let staleSkipped = 0
+          for (const { raw, audit } of candidates.stale) {
+            if (args.limit !== undefined && staleActionable >= args.limit) {
+              break
+            }
+            if (keyedTextForRow(raw) === null) {
+              staleSkipped++
+              staleRows.push({
+                id: audit.id,
+                namespace: audit.namespace,
+                reasons: audit.reasons,
+                action: "skipped",
+                skipReason: "missing content.text in memory_keyed",
+              })
+              continue
+            }
+            staleActionable++
+            staleRows.push({
+              id: audit.id,
+              namespace: audit.namespace,
+              reasons: audit.reasons,
+              action: "would-reembed",
+            })
+          }
           const backfill = yield* backfillMissingVectors({
             db,
             embedder: args.embedder,
@@ -1106,7 +1141,7 @@ export function reembedMemoryVectors(args: {
               ? { namespace: args.namespace }
               : {}),
             ...(args.limit !== undefined
-              ? { limit: Math.max(0, args.limit - candidates.stale.length) }
+              ? { limit: Math.max(0, args.limit - staleActionable) }
               : {}),
             dryRun: true,
           })
@@ -1116,23 +1151,22 @@ export function reembedMemoryVectors(args: {
             staleRows: candidates.staleTotal,
             reembedded: 0,
             backfilled: 0,
-            skipped: backfill.skipped,
-            rows: [
-              ...candidates.stale.map(({ audit }) => ({
-                id: audit.id,
-                namespace: audit.namespace,
-                reasons: audit.reasons,
-                action: "would-reembed" as const,
-              })),
-              ...backfill.rows,
-            ],
+            skipped: staleSkipped + backfill.skipped,
+            rows: [...staleRows, ...backfill.rows],
           }
         }
 
         const rows: MemoryReembedRow[] = []
         let reembedded = 0
         let skipped = 0
+        // Actionable attempts against --limit; text-less skips below
+        // do not consume it (they would otherwise starve every
+        // actionable row sorting after them, run after run).
+        let staleActionable = 0
         for (const candidate of candidates.stale) {
+          if (args.limit !== undefined && staleActionable >= args.limit) {
+            break
+          }
           const text = keyedTextForRow(candidate.raw)
           if (text === null) {
             skipped++
@@ -1145,6 +1179,7 @@ export function reembedMemoryVectors(args: {
             })
             continue
           }
+          staleActionable++
           // Re-derive the enrichment phrases from the current keyed content,
           // mirroring put()'s write path: this UPDATE rebuilds the vector
           // row, so the FTS enrichment column must track
