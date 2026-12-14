@@ -307,16 +307,21 @@ const WebSocketEngine = {
     },
 
 
+    // Returns true only when the frame actually went on the wire, so
+    // callers that claimed state before sending (sendNewThread's create
+    // intent) can roll back instead of waiting on an ack that cannot come.
     send(frame) {
       if (State.ws && State.ws.readyState === WebSocket.OPEN) {
         try {
           State.ws.send(JSON.stringify(frame));
+          return true;
         } catch (e) {
           Logger.error("Failed to send frame over WebSocket:", e);
+          return false;
         }
-      } else {
-        Logger.warn("Attempted to send frame while WebSocket was not OPEN", frame);
       }
+      Logger.warn("Attempted to send frame while WebSocket was not OPEN", frame);
+      return false;
     },
 
     updateStatus(statusClass, text) {
@@ -505,7 +510,11 @@ const WebSocketEngine = {
      */
     sendNewThread(agent) {
       if (!ThreadCreateState.begin()) return;
-      this.send(buildNewThreadFrame(agent));
+      // A dropped frame (offline agent-section "+", socket dying mid-send)
+      // can never produce the thread-created ack that settles the intent;
+      // left claimed, every later begin() returns false and "+ New" is
+      // wedged for the session. Roll the intent back on drop.
+      if (!this.send(buildNewThreadFrame(agent))) ThreadCreateState.fail();
     },
 
     clearTurnTimeout() { clearLivenessWatchdog(); },
@@ -1297,16 +1306,19 @@ const WebSocketEngine = {
       this._adapter = null;
     },
 
+    // Same contract as WebSocketEngine.send: true only on the wire.
     send(frame) {
       if (this._adapter && this._isConnected) {
         try {
           this._adapter.sendFrame(frame);
+          return true;
         } catch (e) {
           Logger.error('[PoolEngine] Failed to send frame:', e);
+          return false;
         }
-      } else {
-        Logger.warn('[PoolEngine] Attempted to send frame while not connected', frame);
       }
+      Logger.warn('[PoolEngine] Attempted to send frame while not connected', frame);
+      return false;
     },
 
     updateStatus(statusClass, text) {
@@ -1581,7 +1593,11 @@ const WebSocketEngine = {
     // the two copies used to drift-risk every added field.
     sendNewThread(agent) {
       if (!ThreadCreateState.begin()) return;
-      this.send(buildNewThreadFrame(agent));
+      // A dropped frame (offline agent-section "+", socket dying mid-send)
+      // can never produce the thread-created ack that settles the intent;
+      // left claimed, every later begin() returns false and "+ New" is
+      // wedged for the session. Roll the intent back on drop.
+      if (!this.send(buildNewThreadFrame(agent))) ThreadCreateState.fail();
     },
 
     checkProtocolVersion(frame) { WebSocketEngine.checkProtocolVersion(frame); },
