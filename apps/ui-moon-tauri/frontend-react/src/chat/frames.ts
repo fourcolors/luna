@@ -781,8 +781,15 @@ export function createFrames(ctx: FramesCtx) {
 
   MoonFrames.register('smart-bar', (frame) => {
     // Server-pushed context item list. SmartBarEngine renders kind="info"
-    // pills above the composer row and hides the bar when empty.
-    SmartBarEngine.applyFrame(frame);
+    // pills above the composer row and hides the bar when empty. The
+    // server re-pushes this for EVERY subscribed thread on a ~20s
+    // interval, so paint only the viewed thread's frame (a null
+    // activeThreadId is the fresh-conversation surface, also not a
+    // background thread's to paint). The model recording below is keyed
+    // by threadId and still runs for background frames.
+    if (!frame.threadId || frame.threadId === State.activeThreadId) {
+      SmartBarEngine.applyFrame(frame);
+    }
     // The model pill carries the thread's CURRENT model (server-side truth,
     // re-pushed after an applied set-thread-config). Feed it into the
     // composer's per-thread map so labels track live switches.
