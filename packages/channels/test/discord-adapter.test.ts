@@ -3541,3 +3541,33 @@ describe("Slice 5 — the reply quote is a containment boundary, not just format
     expect(s.fake.refFetchCalls.length, "a command skips the reference fetch entirely").toBe(0)
   })
 })
+
+describe("restart listener wiring", () => {
+  it("wires transport listeners once across a stop/start cycle", async () => {
+    // The real transport registers via discord.js client.on(...), which
+    // ACCUMULATES listeners, and Client.destroy() does not remove user
+    // listeners. Re-wiring on restart would therefore dispatch every
+    // inbound once per restart generation. The fake's single callback
+    // slot cannot show the duplicate dispatch, so pin the registration
+    // count itself: one wiring per transport lifetime, while login
+    // still runs on every start.
+    const fake = makeFakeTransport()
+    const adapter = makeDiscordAdapter({
+      id: "d-restart-wiring",
+      transport: fake.transport,
+      logLogin: false,
+      allowedUsers: ["user-allowed"],
+    })
+    await withStarted(adapter, async () => {})
+    await Effect.runPromise(adapter.stop())
+    await withStarted(adapter, async () => {})
+    await Effect.runPromise(adapter.stop())
+
+    const count = (member: string) => fake.log.filter((e) => e.member === member).length
+    expect(count("onMessage")).toBe(1)
+    expect(count("onInteraction")).toBe(1)
+    expect(count("onReady")).toBe(1)
+    expect(count("onError")).toBe(1)
+    expect(count("login")).toBe(2)
+  })
+})

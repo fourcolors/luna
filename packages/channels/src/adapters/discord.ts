@@ -1212,6 +1212,14 @@ export const makeDiscordAdapter = (config: DiscordAdapterConfig): ChannelAdapter
   let transport: DiscordTransport | null = config.transport ?? null
   let started = false
   /**
+   * Transport listeners are wired ONCE per transport lifetime, separately
+   * from `started`: the real transport registers via discord.js
+   * `client.on(...)`, which accumulates listeners, and `destroy()` (called
+   * by stop()) does not remove user listeners. Re-wiring on a stop/start
+   * cycle would dispatch every inbound once per restart generation.
+   */
+  let wired = false
+  /**
    * Slash-command registration latch, ONCE per start(): gateway session
    * RESUME refires `ready` on the SAME connection, and re-registering there
    * would be a pointless rate-limited write (the PUT is a bulk overwrite, so
@@ -1815,27 +1823,30 @@ export const makeDiscordAdapter = (config: DiscordAdapterConfig): ChannelAdapter
           typingSwept = false
           // ... and to register commands again (see the latch's doc above).
           commandsRegistered = false
-          t.onMessage(handleInbound)
-          t.onInteraction(handleInteraction)
-          t.onError((e) => {
-            console.warn("[luna/channels] discord: client error:", e.message)
-          })
-          t.onReady((tag) => {
-            if (logLogin) {
-              console.log(`[luna/channels] discord: logged in as ${tag}`)
-              console.log(
-                `[luna/channels] discord: allowlist: ${allowedUsers.size} user(s), ` +
-                  `${allowedChannels.size === 0 ? "any" : String(allowedChannels.size)} channel(s)`,
-              )
-            }
-            // Latch BEFORE the async attempt: a RESUME-refired ready racing
-            // an in-flight registration must not double the PUT. The skip
-            // decision (no guildId) latches too: one line per start().
-            if (!commandsRegistered) {
-              commandsRegistered = true
-              void registerCommandsOnReady(t)
-            }
-          })
+          if (!wired) {
+            wired = true
+            t.onMessage(handleInbound)
+            t.onInteraction(handleInteraction)
+            t.onError((e) => {
+              console.warn("[luna/channels] discord: client error:", e.message)
+            })
+            t.onReady((tag) => {
+              if (logLogin) {
+                console.log(`[luna/channels] discord: logged in as ${tag}`)
+                console.log(
+                  `[luna/channels] discord: allowlist: ${allowedUsers.size} user(s), ` +
+                    `${allowedChannels.size === 0 ? "any" : String(allowedChannels.size)} channel(s)`,
+                )
+              }
+              // Latch BEFORE the async attempt: a RESUME-refired ready racing
+              // an in-flight registration must not double the PUT. The skip
+              // decision (no guildId) latches too: one line per start().
+              if (!commandsRegistered) {
+                commandsRegistered = true
+                void registerCommandsOnReady(t)
+              }
+            })
+          }
         }
 
         yield* Effect.addFinalizer(() =>
