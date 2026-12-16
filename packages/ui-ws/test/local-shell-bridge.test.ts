@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest"
-import { createLocalShellBridge } from "../src/local-shell-bridge.js"
+import { describe, expect, it, vi } from "vitest"
+import {
+  createLocalShellBridge,
+  LOCAL_SHELL_RESULT_GRACE_MS,
+} from "../src/local-shell-bridge.js"
 import type {
   LocalShellCapabilityFrame,
   LocalShellResultFrame,
@@ -428,11 +431,52 @@ describe("local shell bridge", () => {
     })
 
     it("rejects when the request times out", async () => {
+      vi.useFakeTimers()
+      try {
+        const bridge = createLocalShellBridge()
+        bridge.setCapability(cap(), () => undefined, CONN)
+        const pending = bridge.request({
+          threadId: "thr_1",
+          command: "sleep 5",
+          timeoutMs: 5,
+        })
+        const assertion = expect(pending).rejects.toThrow(
+          "local shell request timed out",
+        )
+        // The bridge deadline is the command timeout plus the result grace:
+        // the executor's clock starts after dispatch (transit, approval) and
+        // runs past expiry (force-kill + pipe drain), so rejecting at exactly
+        // timeoutMs would discard its timedOut result.
+        await vi.advanceTimersByTimeAsync(5 + LOCAL_SHELL_RESULT_GRACE_MS)
+        await assertion
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it("accepts a timedOut result that arrives after timeoutMs, within the grace", async () => {
       const bridge = createLocalShellBridge()
-      bridge.setCapability(cap(), () => undefined, CONN)
-      await expect(
-        bridge.request({ threadId: "thr_1", command: "sleep 5", timeoutMs: 5 }),
-      ).rejects.toThrow("local shell request timed out")
+      const sent: unknown[] = []
+      bridge.setCapability(cap(), (f) => sent.push(f), CONN)
+      const pending = bridge.request({
+        threadId: "thr_1",
+        command: "sleep 5",
+        timeoutMs: 20,
+      })
+      // Executor started after dispatch and needed its kill/drain grace, so
+      // its timedOut result lands after the command timeout has elapsed.
+      await new Promise((r) => setTimeout(r, 60))
+      bridge.acceptResult(
+        result(sentRequestId(sent), "cli_1", {
+          exitCode: null,
+          stdout: "partial",
+          timedOut: true,
+        }),
+        "cli_1",
+      )
+      const outcome = await pending
+      expect(outcome.result.timedOut).toBe(true)
+      expect(outcome.result.stdout).toBe("partial")
     })
   })
 
