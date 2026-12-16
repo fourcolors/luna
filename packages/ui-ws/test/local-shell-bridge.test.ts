@@ -539,6 +539,41 @@ describe("local shell bridge", () => {
       expect((await pending).result.stdout).toBe("ok")
     })
 
+    it("rejects the stale connection's in-flight request when it disables", async () => {
+      const bridge = createLocalShellBridge()
+      const oldSend: unknown[] = []
+      const newSend: unknown[] = []
+      bridge.setCapability(cap(), (f) => oldSend.push(f), "conn_old")
+      // Dispatched over the old connection, before the reconnect.
+      const doomed = bridge.request({
+        threadId: "thr_1",
+        command: "sleep 5",
+        timeoutMs: 5_000,
+      })
+      expect(oldSend).toHaveLength(1)
+      // Reconnect: same clientId, new owner. A request on the live
+      // connection must survive the stale disable below.
+      bridge.setCapability(cap(), (f) => newSend.push(f), "conn_new")
+      const live = bridge.request({
+        threadId: "thr_1",
+        command: "pwd",
+        timeoutMs: 5_000,
+      })
+      expect(newSend).toHaveLength(1)
+      // The OLD connection disables: the live registration survives, but the
+      // request dispatched over the old connection can never settle (that
+      // client turned its shell off and its results are dropped), so it
+      // rejects now instead of hanging to the bridge timeout.
+      bridge.setCapability(cap({ enabled: false }), () => undefined, "conn_old")
+      expect(bridge.listTargets().map((t) => t.clientId)).toEqual(["cli_1"])
+      await expect(doomed).rejects.toThrow("local shell disabled")
+      bridge.acceptResult(
+        result(sentRequestId(newSend), "cli_1", { stdout: "ok" }),
+        "cli_1",
+      )
+      expect((await live).result.stdout).toBe("ok")
+    })
+
     it("still removes the client when the owning connection tears down", () => {
       const bridge = createLocalShellBridge()
       bridge.setCapability(cap(), () => undefined, "conn_old")
