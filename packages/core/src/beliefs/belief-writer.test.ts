@@ -6,6 +6,7 @@ import type { MemoryQuery, MemoryRecord } from "@luna/memory"
 import { BeliefWriter } from "./belief-writer.js"
 import { makeBeliefRecord, readBelief, BELIEF_CAP } from "./types.js"
 import type { BeliefValidation } from "./types.js"
+import { beliefStrength } from "./scoring.js"
 
 // Ref-backed memory router double with a working query (namespace/kind/since).
 const FakeMemory = (initial: ReadonlyArray<MemoryRecord> = []) =>
@@ -271,5 +272,26 @@ describe("BeliefWriter", () => {
       ),
     )
     expect(out).toBe(false)
+  })
+
+  it("a rejected validation does not refresh recency or raise strength", async () => {
+    const DAY = 86_400_000
+    const now = 200 * DAY
+    const b = makeBeliefRecord({ statement: "ancient", confidence: 0.8, domain: "d", status: "active", now: 0 })
+    const before = beliefStrength(readBelief(b), b.updatedAt, now)
+    const out = await Effect.runPromise(
+      provide(
+        Effect.gen(function* () {
+          const w = yield* BeliefWriter
+          yield* w.recordValidation(b.id, { at: now, verdict: "rejected", via: "survey" })
+          const mem = yield* MemoryRouterTag
+          return (yield* mem.get(b.id))!
+        }),
+        FakeMemory([b]),
+        Clock.Test(now),
+      ),
+    )
+    expect(out.updatedAt).toBe(0)
+    expect(beliefStrength(readBelief(out), out.updatedAt, now)).toBeLessThan(before)
   })
 })
