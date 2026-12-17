@@ -99,12 +99,18 @@ export class BeliefWriter extends Context.Service<BeliefWriter, BeliefWriterApi>
             (e) => e.at === validation.at && e.verdict === validation.verdict && e.via === validation.via,
           )
           if (alreadyPresent) return true
-          const now = yield* clock.nowMs()
           const content: BeliefContent = {
             ...prev,
             validationHistory: [...prev.validationHistory, validation],
           }
-          yield* mem.put({ ...rec, content, updatedAt: now })
+          // Only a confirmation refreshes recency. Scoring derives the
+          // recency factor from updatedAt, so bumping it on a corrected/
+          // rejected verdict can RAISE an old belief's strength (recency
+          // floor 0.1 -> 1.0 outweighs the validation penalty) and make a
+          // just-rejected belief rank higher for injection / harder to evict.
+          const updatedAt =
+            validation.verdict === "confirmed" ? yield* clock.nowMs() : rec.updatedAt
+          yield* mem.put({ ...rec, content, updatedAt })
           return true
         })
 
