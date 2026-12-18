@@ -265,6 +265,38 @@ describe("client-brokered OAuth flow (mock provider e2e)", () => {
     )
   })
 
+  it("refresh margin exceeds the 10-minute rotation tick: a token with 12 minutes left is refreshed, not left to expire in the snapshot", async () => {
+    // The chat-server rotation tick sleeps 10 minutes between
+    // refreshMounts() calls. With a 5-minute margin, a tick seeing
+    // 6 minutes left skips the refresh and the next tick lands 4 minutes
+    // AFTER expiry, so the mount snapshot carries a dead bearer token.
+    // The margin must exceed the tick interval.
+    const rig = makeRig()
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const svc = yield* ConnectorService
+        const begun = yield* svc.beginAuth({
+          definitionId: "fake-google",
+          label: "x",
+          loopbackPort: 50003,
+        })
+        const state = new URL(begun.authUrl).searchParams.get("state")!
+        yield* svc.completeAuth({ pendingId: begun.pendingId, code: "good-code", state })
+        expect(rig.provider.getRefreshCount()).toBe(0)
+
+        // 12 minutes of life left: inside one rotation tick of expiry.
+        rig.clock.advance((3600 - 12 * 60) * 1000)
+        yield* svc.refreshMounts()
+        expect(rig.provider.getRefreshCount()).toBe(1)
+        const mounts = svc.mountSnapshotSync()
+        expect(
+          (mounts["fake_google_x"] as { headers: { Authorization: string } }).headers
+            .Authorization,
+        ).toMatch(/-2$/)
+      }).pipe(Effect.provide(rig.layer)),
+    )
+  })
+
   it("C1 multi-account: two labels → two instances with distinct mounts + token vars; a SAME-label second flow is rejected", async () => {
     const rig = makeRig()
     await Effect.runPromise(
