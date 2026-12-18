@@ -54,12 +54,21 @@ export interface RefreshInput {
   readonly refreshToken: string
 }
 
+/**
+ * Bound every provider fetch (15s, mirroring the release-fetch bound).
+ * Refresh runs under the connectors single-flight gate and is awaited at
+ * boot hydration; revoke is gated end-to-end inside disconnect. An
+ * endpoint that accepts and never answers must not hang either.
+ */
+const TOKEN_FETCH_TIMEOUT_MS = 15_000
+
 export type FetchLike = (
   url: string,
   init: {
     readonly method: "POST"
     readonly headers: Record<string, string>
     readonly body: string
+    readonly signal: AbortSignal
   },
 ) => Promise<{
   readonly ok: boolean
@@ -114,39 +123,47 @@ const postForm = (
   url: string,
   form: Record<string, string>,
 ): Effect.Effect<TokenResponse, OAuthError> =>
-  Effect.tryPromise({
-    try: () =>
-      fetchImpl(url, {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams(form).toString(),
-      }),
-    catch: (e) =>
-      new OAuthError({ op, message: `token endpoint unreachable: ${String(e)}` }),
-  }).pipe(
-    Effect.flatMap((res) =>
-      Effect.tryPromise({
-        try: () => res.json(),
-        catch: () =>
-          new OAuthError({ op, message: `non-JSON token response (HTTP ${res.status})` }),
-      }).pipe(
-        Effect.flatMap((body) => {
-          if (!res.ok) {
-            const code = (body as { error?: unknown })?.error
-            return Effect.fail(
-              new OAuthError({
-                op,
-                // Provider error CODES are safe (invalid_grant etc.);
-                // never include the response body wholesale.
-                message: `HTTP ${res.status}${typeof code === "string" ? ` (${code})` : ""}`,
-              }),
-            )
-          }
-          return parseTokens(op, body)
+  Effect.gen(function* () {
+    // Keep the timer armed through the body read: a stalled json() is
+    // the same hang as a stalled fetch for the gated caller.
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), TOKEN_FETCH_TIMEOUT_MS)
+    return yield* Effect.tryPromise({
+      try: () =>
+        fetchImpl(url, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams(form).toString(),
+          signal: controller.signal,
         }),
+      catch: (e) =>
+        new OAuthError({ op, message: `token endpoint unreachable: ${String(e)}` }),
+    }).pipe(
+      Effect.flatMap((res) =>
+        Effect.tryPromise({
+          try: () => res.json(),
+          catch: () =>
+            new OAuthError({ op, message: `non-JSON token response (HTTP ${res.status})` }),
+        }).pipe(
+          Effect.flatMap((body) => {
+            if (!res.ok) {
+              const code = (body as { error?: unknown })?.error
+              return Effect.fail(
+                new OAuthError({
+                  op,
+                  // Provider error CODES are safe (invalid_grant etc.);
+                  // never include the response body wholesale.
+                  message: `HTTP ${res.status}${typeof code === "string" ? ` (${code})` : ""}`,
+                }),
+              )
+            }
+            return parseTokens(op, body)
+          }),
+        ),
       ),
-    ),
-  )
+      Effect.ensuring(Effect.sync(() => clearTimeout(timer))),
+    )
+  })
 
 export interface OAuthClientApi {
   readonly exchange: (
@@ -190,13 +207,21 @@ export const makeOAuthClient = (
         : {}),
     }),
   revoke: (input) =>
-    Effect.tryPromise({
-      try: () =>
-        fetchImpl(input.revocationEndpoint, {
-          method: "POST",
-          headers: { "content-type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({ token: input.token }).toString(),
-        }),
-      catch: () => undefined,
-    }).pipe(Effect.ignore),
+    Effect.gen(function* () {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), TOKEN_FETCH_TIMEOUT_MS)
+      return yield* Effect.tryPromise({
+        try: () =>
+          fetchImpl(input.revocationEndpoint, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ token: input.token }).toString(),
+            signal: controller.signal,
+          }),
+        catch: () => undefined,
+      }).pipe(
+        Effect.ignore,
+        Effect.ensuring(Effect.sync(() => clearTimeout(timer))),
+      )
+    }),
 })

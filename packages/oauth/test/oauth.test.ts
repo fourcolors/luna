@@ -3,7 +3,7 @@
  * test vector), authorize-URL construction, and the exchange/refresh wire
  * format against a mock token endpoint.
  */
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { Effect } from "effect"
 import {
   buildAuthorizeUrl,
@@ -156,6 +156,64 @@ describe("OAuthClient — wire format against a mock provider", () => {
     expect(err.message).toBe("HTTP 400 (invalid_grant)")
     expect(err.message).not.toContain("secret-ish")
     expect(JSON.stringify(err)).not.toContain("rt-revoked")
+  })
+
+  it("times out a stalled token endpoint instead of hanging the caller", async () => {
+    // Refresh runs under the connectors single-flight gate (and at boot
+    // hydration), so an endpoint that accepts and never answers must
+    // surface as an OAuthError, not block every connect/disconnect/refresh.
+    vi.useFakeTimers()
+    let signal: AbortSignal | undefined
+    const hangingFetch: FetchLike = (_url, init) => {
+      signal = (init as { signal?: AbortSignal }).signal
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")))
+      })
+    }
+    try {
+      const client = makeOAuthClient(hangingFetch)
+      const pending = Effect.runPromise(
+        client
+          .refresh({
+            tokenEndpoint: "https://oauth2.example.test/token",
+            clientId: "cid",
+            refreshToken: "rt-1",
+          })
+          .pipe(Effect.flip),
+      )
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(signal?.aborted).toBe(true)
+      const err = await pending
+      expect(err._tag).toBe("OAuthError")
+      expect(err.message).toContain("unreachable")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("revoke is time-bounded too, and still never fails", async () => {
+    vi.useFakeTimers()
+    let signal: AbortSignal | undefined
+    const hangingFetch: FetchLike = (_url, init) => {
+      signal = (init as { signal?: AbortSignal }).signal
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")))
+      })
+    }
+    try {
+      const client = makeOAuthClient(hangingFetch)
+      const pending = Effect.runPromise(
+        client.revoke({
+          revocationEndpoint: "https://oauth2.example.test/revoke",
+          token: "rt-1",
+        }),
+      )
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(signal?.aborted).toBe(true)
+      await pending // resolves: disconnect must not hang or fail on revoke
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("missing access_token in a 200 body is an error, not a crash", async () => {
