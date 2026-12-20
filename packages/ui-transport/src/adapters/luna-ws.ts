@@ -107,6 +107,11 @@ export class LunaWsAdapter implements ClientTransportAdapter {
   #ws: WebSocket | null = null
   #lastAttach: AttachResult | null = null
   #disposed = false
+  // Single-flight attach: concurrent attach() callers share one dial.
+  // Without this, two dials race on #ws/#helloReject: the first socket's
+  // hello is ignored as "superseded", its handshake timeout then closes
+  // the SECOND (healthy) socket, and the first socket leaks open.
+  #attachInFlight: Promise<AttachResult> | null = null
 
   readonly #descriptorBroadcast = new Broadcast<AttachResult>()
   readonly #connectionBroadcast = new Broadcast<ConnectionState>()
@@ -250,7 +255,18 @@ export class LunaWsAdapter implements ClientTransportAdapter {
     }
   }
 
-  async attach(): Promise<AttachResult> {
+  attach(): Promise<AttachResult> {
+    if (this.#attachInFlight) return this.#attachInFlight
+    const attempt = this.#attachOnce()
+    this.#attachInFlight = attempt
+    const clear = () => {
+      if (this.#attachInFlight === attempt) this.#attachInFlight = null
+    }
+    attempt.then(clear, clear)
+    return attempt
+  }
+
+  async #attachOnce(): Promise<AttachResult> {
     if (this.#disposed) throw new Error(`LunaWsAdapter(${this.routeKey}): disposed`)
 
     const url = this.#route.endpoints[0]
@@ -259,6 +275,14 @@ export class LunaWsAdapter implements ClientTransportAdapter {
     // If already attached and socket is still open, return cached result.
     if (this.#lastAttach && this.#ws && this.#ws.readyState === this.#ws.OPEN) {
       return this.#lastAttach
+    }
+
+    // A manual attach supersedes any pending auto-reconnect: left armed,
+    // the timer fires mid-attach (or after it succeeds), nulls #ws without
+    // closing the live socket, and dials a duplicate connection.
+    if (this.#reconnectTimer !== null) {
+      clearTimeout(this.#reconnectTimer)
+      this.#reconnectTimer = null
     }
 
     this.#publishConnectionState({ status: "connecting" })
