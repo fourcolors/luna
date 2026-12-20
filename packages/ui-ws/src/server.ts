@@ -892,6 +892,11 @@ const validateAttachments = (
   let totalBytes = 0
   for (let i = 0; i < atts.length; i++) {
     const a = atts[i]!
+    // A null/non-object entry dereferences below and throws a TypeError
+    // defect that kills the handler fiber with no reply (client hangs).
+    if (a === null || typeof a !== "object") {
+      return `attachment[${i}]: must be an object`
+    }
     if (typeof a.mediaType !== "string" || !ALLOWED_ATTACH_MEDIA_TYPES.has(a.mediaType)) {
       return `attachment[${i}]: unsupported mediaType: ${String(a.mediaType)}`
     }
