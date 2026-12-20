@@ -1552,4 +1552,73 @@ describe("LunaWsAdapter", () => {
       expect(anyFractional || anyOffLadder, JSON.stringify(reconnects)).toBe(true)
     }, 10_000)
   })
+
+  describe("attach() single-flight", () => {
+    class CountingSocket {
+      static instances: CountingSocket[] = []
+      readyState = 0
+      #listeners = new Map<string, Set<(e: unknown) => void>>()
+      constructor() {
+        CountingSocket.instances.push(this)
+        queueMicrotask(() => {
+          this.readyState = 1
+          this.#emit("open", {})
+          this.#emit("message", {
+            data: JSON.stringify({ type: "hello", protocolVersion: 2, capabilities: {} }),
+          })
+        })
+      }
+      #emit(type: string, e: unknown) {
+        for (const cb of this.#listeners.get(type) ?? []) cb(e)
+      }
+      addEventListener(type: string, cb: (e: unknown) => void) {
+        if (!this.#listeners.has(type)) this.#listeners.set(type, new Set())
+        this.#listeners.get(type)!.add(cb)
+      }
+      removeEventListener(type: string, cb: (e: unknown) => void) {
+        this.#listeners.get(type)?.delete(cb)
+      }
+      send() {}
+      close() {
+        this.readyState = 3
+      }
+      drop() {
+        this.readyState = 3
+        this.#emit("close", { code: 1006, reason: "test drop", wasClean: false })
+      }
+    }
+
+    const makeAdapter = () =>
+      new LunaWsAdapter(
+        { routeKey: "single-flight", endpoints: ["ws://127.0.0.1:1/ui"], tokenRef: "none" },
+        () => new CountingSocket() as unknown as WebSocket,
+        1000,
+        { baseMs: 60, maxMs: 60, maxAttempts: 3, jitterMs: 0 },
+      )
+
+    it("concurrent attach() calls dial one socket and share the result", async () => {
+      CountingSocket.instances = []
+      const adapter = makeAdapter()
+      const [r1, r2] = await Promise.all([adapter.attach(), adapter.attach()])
+      expect(CountingSocket.instances.length).toBe(1)
+      expect(r2).toBe(r1)
+      await adapter.dispose()
+    }, 10_000)
+
+    it("manual attach() during reconnect backoff cancels the pending timer", async () => {
+      CountingSocket.instances = []
+      const adapter = makeAdapter()
+      await adapter.attach()
+      CountingSocket.instances.at(-1)?.drop()
+      // Reconnect timer is now pending (60ms). A manual attach must supersede
+      // it: when the timer would have fired, no third socket may be dialed
+      // and the manually attached socket must stay the live one.
+      await adapter.attach()
+      expect(CountingSocket.instances.length).toBe(2)
+      await new Promise((r) => setTimeout(r, 200))
+      expect(CountingSocket.instances.length).toBe(2)
+      expect(CountingSocket.instances.at(-1)?.readyState).toBe(1)
+      await adapter.dispose()
+    }, 10_000)
+  })
 })
