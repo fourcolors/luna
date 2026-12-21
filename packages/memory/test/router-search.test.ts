@@ -188,6 +188,58 @@ describe.skipIf(!hasBunSqlite)("MemoryRouter.search()", () => {
     ])
   })
 
+  it("normalizes unvalidated topK/limit instead of returning the whole store", async () => {
+    // topK reaches the router unvalidated from the WS memory-search
+    // frame (JSON 1e999 parses to Infinity). A negative count used to
+    // hit slice(0, -1) / LIMIT -1 semantics and return nearly every
+    // row; Infinity disabled the cap entirely.
+    const out = await run(
+      Effect.gen(function* () {
+        const vec = yield* SqliteVectorBackend
+        const router = makeRouter([{ pattern: "*", backend: vec }])
+        for (const id of ["tk1", "tk2", "tk3"]) {
+          yield* router.put(
+            makeRecord({
+              id,
+              namespace: "notes:topk",
+              kind: "note",
+              content: { text: `topk probe ${id}` },
+            }),
+          )
+        }
+        const search = (topK: number) =>
+          Stream.runCollect(
+            router.search({
+              queryText: "topk probe",
+              namespace: "notes:topk",
+              topK,
+            }),
+          ).pipe(Effect.map((hits) => Array.from(hits).length))
+        const query = (limit: number) =>
+          Stream.runCollect(
+            router.query({ namespace: "notes:topk", limit }),
+          ).pipe(Effect.map((rows) => Array.from(rows).length))
+        return {
+          negativeTopK: yield* search(-1),
+          fractionalTopK: yield* search(2.5),
+          infiniteTopK: yield* search(Number.POSITIVE_INFINITY),
+          nanTopK: yield* search(Number.NaN),
+          negativeLimit: yield* query(-1),
+          fractionalLimit: yield* query(1.5),
+          infiniteLimit: yield* query(Number.POSITIVE_INFINITY),
+        }
+      }),
+    )
+    expect(out.negativeTopK).toBe(0)
+    expect(out.fractionalTopK).toBe(2)
+    // Non-finite topK falls back to the default 10, so all 3 rows fit.
+    expect(out.infiniteTopK).toBe(3)
+    expect(out.nanTopK).toBe(3)
+    expect(out.negativeLimit).toBe(0)
+    expect(out.fractionalLimit).toBe(1)
+    expect(out.infiniteLimit).toBe(0)
+  })
+
   it("fan-out fails cleanly when no vector backends are registered", async () => {
     const keyed = Effect.runSync(
       Effect.provide(InMemoryBackend, InMemoryBackend.Default),
