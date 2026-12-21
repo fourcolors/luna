@@ -225,6 +225,7 @@ describe.skipIf(!hasBunSqlite)("MemoryRouter.search()", () => {
           infiniteTopK: yield* search(Number.POSITIVE_INFINITY),
           nanTopK: yield* search(Number.NaN),
           negativeLimit: yield* query(-1),
+          subOneLimit: yield* query(0.5),
           fractionalLimit: yield* query(1.5),
           infiniteLimit: yield* query(Number.POSITIVE_INFINITY),
         }
@@ -236,6 +237,7 @@ describe.skipIf(!hasBunSqlite)("MemoryRouter.search()", () => {
     expect(out.infiniteTopK).toBe(3)
     expect(out.nanTopK).toBe(3)
     expect(out.negativeLimit).toBe(0)
+    expect(out.subOneLimit).toBe(0)
     expect(out.fractionalLimit).toBe(1)
     expect(out.infiniteLimit).toBe(0)
   })

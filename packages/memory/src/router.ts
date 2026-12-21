@@ -176,9 +176,14 @@ export function makeRouter(
     // negative or non-finite limit is invalid input and fails closed
     // with no rows rather than slice/LIMIT semantics returning the
     // whole store.
+    // limit < 1 also covers a fractional limit below 1, which would
+    // otherwise normalize to the backend-defined limit-0 contract
+    // (uncapped on in-memory) instead of failing closed. An explicit
+    // integer 0 is the one case that keeps that contract.
     if (
       q.limit !== undefined &&
-      (!Number.isFinite(q.limit) || q.limit < 0)
+      q.limit !== 0 &&
+      (!Number.isFinite(q.limit) || q.limit < 1)
     ) {
       return Stream.empty
     }
