@@ -1083,6 +1083,107 @@ d("sqlite-vector maintenance", () => {
     }
   })
 
+  it("reembed backfill skips a row whose text was removed since the scan", async () => {
+    // Lost-update guard, backfill half, text-removal race: a concurrent
+    // put() that removes the text (and tightens the scope) leaves the
+    // keyed row present with no vector, so an existence-only guard
+    // inserts the scan-time snapshot and resurrects the removed text
+    // under the old, broader scope. The backfill must skip the row
+    // instead; there is nothing left to embed.
+    //
+    // Same missing-vector fixture as the concurrent-write test above.
+    const { dbPath, cleanup } = await makeOldVectorDb()
+    try {
+      const bunSqlite = (await import("bun:sqlite" as string)) as {
+        Database: new (p: string) => {
+          run: (sql: string) => void
+          query: (sql: string) => {
+            all: (...p: unknown[]) => unknown[]
+          }
+          close: () => void
+        }
+      }
+      const raw = new bunSqlite.Database(dbPath)
+      try {
+        raw.run("DELETE FROM memory_vectors WHERE id = 'legacy-1'")
+      } finally {
+        raw.close()
+      }
+      const layer = Layer.provideMerge(
+        SqliteVectorBackend.fromPath(dbPath),
+        Layer.merge(StubEmbedderLayer, LunaSqliteBootstrapLive),
+      )
+      const { result, raced } = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const b = yield* SqliteVectorBackend
+            let raced = false
+            const racingEmbedder: EmbedderApi = {
+              provider: "replacement",
+              model: "replacement",
+              dimension: 64,
+              embeddingFormat: "memory-note-v1",
+              embed: (_input) =>
+                Effect.gen(function* () {
+                  if (!raced) {
+                    raced = true
+                    // Simulate the concurrent writer: the text is
+                    // removed and the scope tightened while the reembed
+                    // is busy embedding the backfill row.
+                    yield* Effect.orDie(
+                      b.put(
+                        makeRecord({
+                          id: "legacy-1",
+                          namespace: "notes",
+                          kind: "note",
+                          content: {},
+                          scope: {
+                            observerId: "luna",
+                            subjectId: "operator",
+                            visibility: "private",
+                          },
+                        }),
+                      ),
+                    )
+                  }
+                  return new Float32Array(64).fill(1 / 8)
+                }),
+            }
+            const result = yield* reembedMemoryVectors({
+              dbPath,
+              embedder: racingEmbedder,
+              dryRun: false,
+            })
+            return { result, raced }
+          }).pipe(Effect.provide(layer)),
+        ),
+      )
+      expect(raced).toBe(true)
+      expect(result.backfilled).toBe(0)
+      expect(result.skipped).toBe(1)
+      expect(result.rows).toEqual([
+        expect.objectContaining({
+          id: "legacy-1",
+          action: "skipped",
+          skipReason: expect.stringContaining("changed since the scan"),
+        }),
+      ])
+
+      // The removed text must not come back as a searchable vector row.
+      const check = new bunSqlite.Database(dbPath)
+      try {
+        const vecs = check
+          .query("SELECT text FROM memory_vectors WHERE id = 'legacy-1'")
+          .all() as { text: string }[]
+        expect(vecs).toHaveLength(0)
+      } finally {
+        check.close()
+      }
+    } finally {
+      cleanup()
+    }
+  })
+
   it("reembed --limit caps the total rows processed across stale reembed and backfill", async () => {
     // Regression test: --limit is documented as "cap rows processed by
     // reembed" (apps/agent-cli/src/memory.ts), but reembedMemoryVectors
