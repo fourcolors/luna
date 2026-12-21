@@ -912,8 +912,13 @@ function backfillMissingVectors(args: {
       // consistent. The delete race needs its own check below: OR IGNORE
       // does not apply to foreign-key violations, so inserting for a
       // deleted keyed row would still raise SQLITE_CONSTRAINT_FOREIGNKEY.
+      // Existence alone is not enough, though: a concurrent put() that
+      // removes the text (or tightens the scope) leaves the keyed row
+      // present with no vector, and inserting the scan-time snapshot
+      // would resurrect the removed text under the old scope. The
+      // keyed row must still match the snapshot field for field.
       const backfillOutcome = yield* Effect.try({
-        try: (): "inserted" | "concurrent-write" | "deleted" => {
+        try: (): "inserted" | "concurrent-write" | "deleted" | "changed" => {
           args.db.run("BEGIN IMMEDIATE")
           try {
             // Re-check the keyed row inside the transaction: a
@@ -921,11 +926,26 @@ function backfillMissingVectors(args: {
             // BEGIN IMMEDIATE holds the write lock, so the check is
             // stable through the INSERT below.
             const keyed = args.db
-              .query(`SELECT id FROM memory_keyed WHERE id = ?`)
-              .get(row.id) as { id: string } | null | undefined
+              .query(
+                `SELECT namespace, kind, content_json, tags_json,
+                        scope_json, updated_at
+                 FROM memory_keyed WHERE id = ?`,
+              )
+              .get(row.id) as Omit<MissingVectorRow, "id"> | null | undefined
             if (keyed == null) {
               args.db.run("COMMIT")
               return "deleted"
+            }
+            if (
+              keyed.namespace !== row.namespace ||
+              keyed.kind !== row.kind ||
+              keyed.content_json !== row.content_json ||
+              keyed.tags_json !== row.tags_json ||
+              keyed.scope_json !== row.scope_json ||
+              keyed.updated_at !== row.updated_at
+            ) {
+              args.db.run("COMMIT")
+              return "changed"
             }
             const result = args.db
               .query(
@@ -986,7 +1006,9 @@ function backfillMissingVectors(args: {
           skipReason:
             backfillOutcome === "concurrent-write"
               ? "row already has a vector (concurrent write); the concurrent writer already stored fresh vectors"
-              : "row deleted since the scan (concurrent delete)",
+              : backfillOutcome === "changed"
+                ? "row changed since the scan (concurrent write); the scan snapshot is stale"
+                : "row deleted since the scan (concurrent delete)",
         })
         continue
       }
