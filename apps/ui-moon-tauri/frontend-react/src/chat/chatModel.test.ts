@@ -144,6 +144,31 @@ describe("chatModelReducer - turn lifecycle", () => {
     expect(s.turns).toHaveLength(0)
   })
 
+  it("finishTurn keeps the authoritative final text when no delta was seen", () => {
+    let s = chatModelReducer(createInitialChatModelState(), { type: "begin-pending-assistant" })
+    s = chatModelReducer(s, { type: "finish-turn", turnId: "t1", fullText: "complete answer", ts: 7 })
+    expect(s.turns).toHaveLength(1)
+    expect(s.turns[0]).toMatchObject({ status: "done", ts: 7 })
+    expect(s.turns[0]?.segments).toEqual([{ kind: "text", raw: "complete answer", done: true }])
+  })
+
+  it("finishTurn creates the turn from final text when the turn itself was never seen", () => {
+    const s = chatModelReducer(createInitialChatModelState(), {
+      type: "finish-turn",
+      turnId: "t9",
+      fullText: "missed stream",
+      ts: 9,
+    })
+    expect(s.turns[0]?.segments).toEqual([{ kind: "text", raw: "missed stream", done: true }])
+    expect(s.turns[0]).toMatchObject({ status: "done", ts: 9 })
+  })
+
+  it("finishTurn does not duplicate final text over delta-built segments", () => {
+    let s = chatModelReducer(createInitialChatModelState(), { type: "apply-delta", turnId: "t1", text: "hi" })
+    s = chatModelReducer(s, { type: "finish-turn", turnId: "t1", fullText: "hi", ts: 1 })
+    expect(s.turns[0]?.segments).toEqual([{ kind: "text", raw: "hi", done: true }])
+  })
+
   it("finishTurn on an unknown turnId with no pending placeholder is a no-op", () => {
     const s0 = chatModelReducer(createInitialChatModelState(), { type: "append-banner", text: "hi" })
     const s1 = chatModelReducer(s0, { type: "finish-turn", turnId: "ghost", ts: 1 })

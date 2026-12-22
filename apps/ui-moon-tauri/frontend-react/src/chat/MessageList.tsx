@@ -734,8 +734,13 @@ function createChatStateBridge(store: ChatModelStore, getGrouped: () => boolean)
     applyToolResult(toolCallId, ok, output, truncated) {
       store.dispatch({ type: "apply-tool-result", toolCallId, ok, output, truncated })
     },
-    finishTurn(turnId, _fullText, ts) {
-      store.dispatch({ type: "finish-turn", turnId, ...(ts !== undefined ? { ts } : {}) })
+    finishTurn(turnId, fullText, ts) {
+      store.dispatch({
+        type: "finish-turn",
+        turnId,
+        ...(fullText ? { fullText } : {}),
+        ...(ts !== undefined ? { ts } : {}),
+      })
     },
     failTurn(turnId, errorText) {
       store.dispatch({ type: "fail-turn", turnId, ...(errorText !== undefined ? { errorText } : {}) })
