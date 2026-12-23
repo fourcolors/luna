@@ -190,6 +190,31 @@ describe("markdownToTelegramHtml — block structure", () => {
     )
   })
 
+  it("does not treat a one-line triple-backtick span as a fence opener", () => {
+    // CommonMark: a backtick fence's info string may not contain backticks,
+    // so "```hello```" is an inline code span, not an opener. The old
+    // FENCE_RE captured "hello```" as the language and swallowed every
+    // following line into the block (or dropped it at end of input).
+    expect(markdownToTelegramHtml("```hello```\nnext line")).toBe(
+      "<code>hello</code>\nnext line",
+    )
+    expect(markdownToTelegramHtml("```hello world```\nnext line")).toBe(
+      "<code>hello world</code>\nnext line",
+    )
+    expect(markdownToTelegramHtml("run ```make test``` now")).toBe(
+      "run <code>make test</code> now",
+    )
+  })
+
+  it("still opens a tilde fence whose info string contains backticks", () => {
+    // The no-backticks-in-info rule is specific to backtick fences
+    // (CommonMark); a tilde fence's info may contain backticks, so this
+    // stays a block and only the first info word becomes the language.
+    expect(markdownToTelegramHtml("~~~md ```\nx = 1\n~~~")).toBe(
+      '<pre><code class="language-md">x = 1</code></pre>',
+    )
+  })
+
   it("groups consecutive quote lines into one blockquote", () => {
     expect(markdownToTelegramHtml("> line one\n> line two")).toBe(
       "<blockquote>line one\nline two</blockquote>",
