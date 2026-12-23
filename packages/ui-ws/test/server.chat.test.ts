@@ -591,6 +591,47 @@ describe("UIWebSocketServer (chat routing)", () => {
     expect(frames.some((f) => f.type === "user-accepted")).toBe(false)
   })
 
+  it("user-message with a null attachment entry surfaces assistant-error instead of hanging", async () => {
+    // validateAttachments guards the array itself, but a null ENTRY reached
+    // `a.mediaType` and threw a TypeError defect inside the handler fiber:
+    // no assistant-error frame, client hangs waiting for a turn that never
+    // starts. Same malformed-frame class as the non-array guard above.
+    rig = await startChatRig((t) => `echo:${t}`)
+    const frames = await driveSequence(
+      rig.url,
+      [
+        {
+          waitFor: (f) => f.type === "hello",
+          thenSend: () => [{ type: "new-thread", model: "claude-test" }],
+        },
+        {
+          waitFor: (f) => f.type === "thread-snapshot",
+          thenSend: (snap) => {
+            if (snap.type !== "thread-snapshot") return []
+            return [
+              {
+                type: "user-message",
+                threadId: snap.threadId,
+                text: "hi",
+                attachments: [null],
+              } as unknown as ClientFrame,
+            ]
+          },
+        },
+      ],
+      64,
+      5000,
+      (f) => f.type === "assistant-error",
+    )
+    const err = frames.find((f) => f.type === "assistant-error")
+    expect(err).toBeDefined()
+    if (err?.type === "assistant-error") {
+      expect(err.error.kind).toBe("sdk")
+    }
+    // No turn was started: no user-accepted frame for the malformed message.
+    expect(frames.some((f) => f.type === "user-accepted")).toBe(false)
+  })
+
   it("user-message with non-string client.name surfaces assistant-error instead of hanging", async () => {
     // frame.client is attacker-controlled JSON (parsed with a bare cast, no
     // schema validation). applyClientMarker does `client.name.replace` with
