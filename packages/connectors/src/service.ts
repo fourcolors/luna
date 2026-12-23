@@ -43,8 +43,14 @@ export type McpServerConfigLike = Readonly<Record<string, unknown>>
 
 /** How long a begun-but-not-completed OAuth grant stays redeemable. */
 const PENDING_AUTH_TTL_MS = 10 * 60 * 1000
-/** Refresh an access token when it has less than this left. */
-const ACCESS_TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000
+/**
+ * Refresh an access token when it has less than this left. MUST exceed
+ * the chat-server rotation tick (10 minutes between refreshMounts()
+ * calls): with a shorter margin, a tick can see more than the margin
+ * left, skip the refresh, and the next tick lands after expiry, leaving
+ * a dead bearer token in the mount snapshot.
+ */
+const ACCESS_TOKEN_REFRESH_MARGIN_MS = 15 * 60 * 1000
 
 interface PendingAuth {
   readonly pendingId: string
