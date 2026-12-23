@@ -250,7 +250,16 @@ export const createLocalShellBridge = (): LocalShellBridge => {
       // Only the CURRENT registration's own connection may remove it, same
       // guard as removeClient: a stale connection disabling after a reconnect
       // must not wipe the live registration or reject its in-flight requests.
+      // But the requests dispatched over the disabling connection itself can
+      // never settle: that client just turned its shell off, and the
+      // transport drops its result frames once it disables, so reject those
+      // (and only those) instead of leaving them to the bridge timeout.
+      // Mirrors removeClient's stale-teardown handling.
       if (cur !== undefined && cur.connId !== connId) {
+        rejectPendingForConn(
+          connId,
+          `local shell disabled for ${frame.clientId}`,
+        )
         return { ...base, enabled: false, accepted: true, message: "local shell disabled" }
       }
       if (clients.delete(frame.clientId)) {
