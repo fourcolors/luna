@@ -1605,39 +1605,44 @@ export const makeTelegramAdapter = (config: TelegramAdapterConfig): ChannelAdapt
 
     // Continuous poll: keeps calling pollOnce, advancing the offset.
     // Never returns normally; only stops on interruption.
+    // A while loop, NOT recursion via `return yield* loop`: each recursive
+    // cycle suspends the outer generator awaiting the inner one, retaining
+    // a continuation frame per poll forever (~1 MB/day at the idle
+    // long-poll cadence, unbounded in a long-running daemon).
     const loop: Effect.Effect<never, never> = Effect.gen(function* () {
-      const offset = yield* Ref.get(offsetRef)
-      const nextOffset = yield* pollOnce(offset).pipe(
-        // Log each transient failure before backing off, so a stalled poll loop
-        // is visible instead of silent (previously every getUpdates error was
-        // swallowed with no trace). A 409 Conflict specifically means another
-        // getUpdates consumer is polling this bot token (a second server
-        // instance or a leaked webhook) and will NOT clear on its own — flag it
-        // distinctly. Logging only; the retry/offset behavior is unchanged.
-        Effect.tapCause((cause) =>
-          Effect.sync(() => {
-            const text = Cause.pretty(cause)
-            if (/\b409\b/.test(text) || text.toLowerCase().includes("conflict")) {
-              console.warn(
-                `[luna/channels] telegram: getUpdates 409 Conflict — another poller ` +
-                  `is consuming this bot token (second instance or leaked webhook); ` +
-                  `retrying with backoff. ${text}`,
-              )
-            } else {
-              console.warn(
-                `[luna/channels] telegram: getUpdates failed, retrying with backoff: ${text}`,
-              )
-            }
-          }),
-        ),
-        // Retry on any error with exponential backoff (1 s → 30 s).
-        // After retry, the error channel is `never` for our scheduling purposes —
-        // we cast via catchCause to satisfy the type system.
-        Effect.retry(pollRetrySchedule),
-        Effect.catchCause(() => Effect.succeed(offset)), // fallback: keep same offset
-      )
-      yield* Ref.set(offsetRef, nextOffset)
-      return yield* loop
+      while (true) {
+        const offset = yield* Ref.get(offsetRef)
+        const nextOffset = yield* pollOnce(offset).pipe(
+          // Log each transient failure before backing off, so a stalled poll loop
+          // is visible instead of silent (previously every getUpdates error was
+          // swallowed with no trace). A 409 Conflict specifically means another
+          // getUpdates consumer is polling this bot token (a second server
+          // instance or a leaked webhook) and will NOT clear on its own — flag it
+          // distinctly. Logging only; the retry/offset behavior is unchanged.
+          Effect.tapCause((cause) =>
+            Effect.sync(() => {
+              const text = Cause.pretty(cause)
+              if (/\b409\b/.test(text) || text.toLowerCase().includes("conflict")) {
+                console.warn(
+                  `[luna/channels] telegram: getUpdates 409 Conflict — another poller ` +
+                    `is consuming this bot token (second instance or leaked webhook); ` +
+                    `retrying with backoff. ${text}`,
+                )
+              } else {
+                console.warn(
+                  `[luna/channels] telegram: getUpdates failed, retrying with backoff: ${text}`,
+                )
+              }
+            }),
+          ),
+          // Retry on any error with exponential backoff (1 s → 30 s).
+          // After retry, the error channel is `never` for our scheduling purposes —
+          // we cast via catchCause to satisfy the type system.
+          Effect.retry(pollRetrySchedule),
+          Effect.catchCause(() => Effect.succeed(offset)), // fallback: keep same offset
+        )
+        yield* Ref.set(offsetRef, nextOffset)
+      }
     }) as Effect.Effect<never, never>
 
     return loop
