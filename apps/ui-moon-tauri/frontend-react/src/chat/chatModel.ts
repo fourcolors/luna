@@ -170,7 +170,7 @@ export type ChatModelAction =
       readonly output: string
       readonly truncated: boolean
     }
-  | { readonly type: "finish-turn"; readonly turnId: string; readonly ts?: number }
+  | { readonly type: "finish-turn"; readonly turnId: string; readonly fullText?: string; readonly ts?: number }
   | { readonly type: "fail-turn"; readonly turnId: string; readonly errorText?: string }
   | { readonly type: "mark-run-settled" }
   | { readonly type: "drop-pending-assistant" }
@@ -486,10 +486,38 @@ export function chatModelReducer(state: ChatModelState, action: ChatModelAction)
     case "finish-turn": {
       let idx = findTurnIndexById(state.turns, action.turnId)
       if (idx === -1) idx = findPendingIndex(state.turns)
-      if (idx === -1) return state
+      const fullText = typeof action.fullText === "string" ? action.fullText : ""
+      if (idx === -1) {
+        // The deltas (and the turn) never reached this window, e.g. it
+        // attached mid-step after the snapshot was built. The done frame
+        // carries the authoritative final text; dropping it loses the
+        // answer from the live transcript until a switch-away/back paints
+        // it from the per-thread cache.
+        if (!fullText) return state
+        return {
+          turns: [
+            ...state.turns,
+            {
+              key: action.turnId ? "t-" + action.turnId : "done-" + state.turns.length,
+              role: "assistant",
+              status: "done",
+              segments: [{ kind: "text", raw: fullText, done: true }],
+              previews: null,
+              turnId: action.turnId,
+              ...(Number.isFinite(action.ts) ? { ts: action.ts as number } : {}),
+            },
+          ],
+        }
+      }
       const turn = state.turns[idx]
       if (!turn) return state
-      const segments = closeOpenTextSegments(turn.segments)
+      let segments = closeOpenTextSegments(turn.segments)
+      // Same missed-delta case with a placeholder/tool-only turn present:
+      // seed the final text only when no delta built a text segment, so a
+      // normal stream can never duplicate its own text.
+      if (fullText && !segments.some((seg) => seg.kind === "text")) {
+        segments = [...segments, { kind: "text", raw: fullText, done: true }]
+      }
       const turns = state.turns.slice()
       if (segments.length === 0) {
         // Drop the turn entirely if it has no visible content (zero text +
