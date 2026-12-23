@@ -107,4 +107,22 @@ describe("tauriBoot — production call sites still dial after timeout helpers",
     expect(csp).toMatch(/connect-src[^;]*http:\/\/ipc\.localhost/)
     expect(csp).toMatch(/connect-src[^;]*\bws:/)
   })
+
+  it("CSP connect-src allows the GitHub origin the server update check fetches", () => {
+    const conf = JSON.parse(
+      readFileSync(path.join(root, "src-tauri/tauri.conf.json"), "utf8"),
+    ) as { app: { security: { csp: string } } }
+    const check = readFileSync(
+      path.join(root, "frontend-react/src/panels/settings-updates/server-update-check.ts"),
+      "utf8",
+    )
+    const url = /RELEASES_URL = "(https:\/\/[^"]+)"/.exec(check)?.[1]
+    expect(url).toBeTruthy()
+    const origin = new URL(url!).origin
+    const connectSrc = conf.app.security.csp
+      .split(";")
+      .map((d) => d.trim())
+      .find((d) => d.startsWith("connect-src"))
+    expect(connectSrc?.split(/\s+/)).toContain(origin)
+  })
 })
