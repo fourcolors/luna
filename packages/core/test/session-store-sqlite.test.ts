@@ -693,6 +693,41 @@ d("SessionStore.fromPath (sqlite)", () => {
     expect(ids.bounded).toEqual(["m7", "m8", "m9"])
   })
 
+  // Regression: opening a thread showed only its last few exchanges because
+  // stream_event rows (one per streamed token batch) filled the snapshot
+  // window. transcriptOnly must count the bound over renderable rows only.
+  it("readMessages with { limit, transcriptOnly } skips stream_event, system, and subagent rows when counting the bound", async () => {
+    const ids = await provideMem(
+      Effect.gen(function* () {
+        const store = yield* SessionStore
+        yield* store.create({ id: "noisy", options: { model: "m" }, createdAt: 0 })
+        let ts = 0
+        const add = (messageId: string, kind: "user" | "assistant" | "stream_event" | "system", parentId: string | null = null) =>
+          store.appendMessage({ sessionId: "noisy", messageId, ts: ts++, parentId, kind, payload: {} })
+        yield* add("u0", "user")
+        yield* add("a0", "assistant")
+        yield* add("u1", "user")
+        // One long turn: far more deltas than the bound.
+        for (let i = 0; i < 20; i++) yield* add(`d${i}`, "stream_event")
+        yield* add("sys", "system")
+        yield* add("sub", "assistant", "toolu_parent")
+        yield* add("a1", "assistant")
+        const plain = yield* Stream.runCollect(store.readMessages("noisy", { limit: 3 }))
+        const transcript = yield* Stream.runCollect(
+          store.readMessages("noisy", { limit: 3, transcriptOnly: true }),
+        )
+        return {
+          plain: Array.from(plain).map((m) => m.id),
+          transcript: Array.from(transcript).map((m) => m.id),
+        }
+      }),
+    )
+    // Unfiltered window is all noise: the user's question is gone.
+    expect(ids.plain).toEqual(["sys", "sub", "a1"])
+    // Transcript window reaches past the deltas, in ascending seq order.
+    expect(ids.transcript).toEqual(["a0", "u1", "a1"])
+  })
+
   it("readMessages with no opts (existing callers) is unaffected by the bounded read path", async () => {
     const ids = await provideMem(
       Effect.gen(function* () {

@@ -383,6 +383,19 @@ export const makeSessionStoreSqlite = (
            SELECT * FROM messages WHERE session_id = ? ORDER BY seq DESC LIMIT ?
          ) ORDER BY seq ASC`,
       )
+      // Same bound, counted over TRANSCRIPT rows only: top-level user and
+      // assistant envelopes, the only kinds projectOne can render. Without
+      // this filter, `stream_event` rows (one per streamed token batch) fill
+      // ~90% of the window, so a thread opened in the UI showed only its last
+      // few exchanges and its older history silently vanished.
+      const messagesRecentTranscript = db.query(
+        `SELECT * FROM (
+           SELECT * FROM messages
+            WHERE session_id = ? AND parent_id IS NULL
+              AND kind IN ('user', 'assistant')
+            ORDER BY seq DESC LIMIT ?
+         ) ORDER BY seq ASC`,
+      )
       // Bounded lookup for the thread's first top-level user message — used by
       // sidebar title derivation. LIMIT 1 so it never materializes the whole
       // message log (the reason readMessages was too costly for derive-on-read).
@@ -672,10 +685,13 @@ export const makeSessionStoreSqlite = (
        * including the heavy `content_json` column, over the entire message
        * log. Omitted `opts`/`opts.limit` is the original unbounded query —
        * existing callers (findStoredById, dream gatherInputs) are unaffected.
+       * `opts.transcriptOnly` (only meaningful with a limit) counts the bound
+       * over top-level user/assistant rows so streaming deltas cannot crowd
+       * real history out of the window.
        */
       const readMessages = (
         sessionId: string,
-        opts?: { readonly limit?: number },
+        opts?: { readonly limit?: number; readonly transcriptOnly?: boolean },
       ): Stream.Stream<StoredMessage, IntegrityError> =>
         Stream.unwrap(
           Effect.sync(() => {
@@ -688,9 +704,12 @@ export const makeSessionStoreSqlite = (
               )
             }
             const limit = opts?.limit
+            const bounded = opts?.transcriptOnly === true
+              ? messagesRecentTranscript
+              : messagesRecent
             const rows =
               limit !== undefined && limit >= 0
-                ? (messagesRecent.all(sessionId, limit) as MessageDbRow[])
+                ? (bounded.all(sessionId, limit) as MessageDbRow[])
                 : (messagesAll.all(sessionId) as MessageDbRow[])
             return Stream.fromIterable(rows.map(rowToMessage))
           }),
