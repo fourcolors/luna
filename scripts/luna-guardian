@@ -1230,12 +1230,16 @@ publish_engine() {
       fi
       rm -rf "$tmp"
       # A pin that is not intact (no .complete, OR .complete with missing or
-      # empty files after a crash) is not published: remove and re-publish.
-      if [[ -e "$pin" ]] && ! engine_intact "$pin"; then
-        if [[ -f "$pin/.complete" ]]; then
-          luna_warn "engine $pin has .complete but is not intact (missing or empty $(engine_defect "$pin" || true)); re-publishing"
-        fi
-        rm -rf "$pin"
+      # empty files after a crash) is re-published. The old pin is NOT
+      # removed here: it may be degraded but still serving (e.g. only
+      # luna-doctor missing, current-<profile> pointing at it), and staging
+      # below can fail (compile, cp, postconditions) or the host can lose
+      # power mid-publish. Deleting it up front would leave current-*
+      # dangling with no guardian at all, strictly worse than degraded.
+      # It is removed only at the flip, once the replacement is staged,
+      # validated, and durable.
+      if [[ -e "$pin" ]] && ! engine_intact "$pin" && [[ -f "$pin/.complete" ]]; then
+        luna_warn "engine $pin has .complete but is not intact (missing or empty $(engine_defect "$pin" || true)); re-publishing"
       fi
       if ! engine_intact "$pin"; then
         # ERR, not EXIT: the caller already holds an EXIT/INT/TERM trap for
@@ -1341,7 +1345,16 @@ publish_engine() {
         sync
         touch "$tmp/.complete"
         sync
-        mv "$tmp" "$pin"
+        # Flip: only now, with the replacement staged and validated, may a
+        # non-intact old pin be removed (mv onto an existing dir would nest
+        # the staging dir inside it). An intact pin appearing here (another
+        # publisher won outside this lock) is kept and staging discarded.
+        if engine_intact "$pin"; then
+          rm -rf "$tmp"
+        else
+          rm -rf "$pin"
+          mv "$tmp" "$pin"
+        fi
         sync
         # Clear the trap: traps are process-global, not function-scoped, so
         # a stale one would fire on unrelated failures for the rest of this

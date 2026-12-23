@@ -3004,6 +3004,36 @@ printf 'rc=%s probes=%s\\n' "$rc" "$(cat "${probeCount}")"
     expect(existsSync(pin)).toBe(false)
   })
 
+  it("publish_engine keeps a degraded-but-serving pin when staging fails", () => {
+    const temp = mkdtempSync(join(tmpdir(), "luna-guardian-publish-keep-pin-"))
+    trackDir(temp)
+    const bin = join(temp, "bin")
+    const pinBase = join(temp, "pins")
+    const sha = "d".repeat(40)
+    const pin = join(pinBase, `engine@${sha}`)
+    mkdirSync(bin, { recursive: true })
+    mkdirSync(pin, { recursive: true })
+    // Degraded but serving: .complete and an executable guardian survive,
+    // luna-doctor is gone, so the pin is not intact and re-publish runs.
+    writeStub(join(pin, "luna-guardian"), "#!/usr/bin/env bash\nexit 0\n")
+    writeFileSync(join(pin, ".complete"), "")
+    // Compile fails mid-staging: the old pin must survive, or
+    // current-<profile> dangles with no guardian at all.
+    writeStub(join(bin, "bun"), "#!/usr/bin/env bash\nexit 1\n")
+
+    const result = spawnSync("bash", ["-c",
+      `source "$1"; P_INCUS=""; P_LAYOUT="inplace"; P_REPO=""; publish_engine "$2" "$3" "$4"`,
+      "_", guardian, root, sha, pin], {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...process.env, LUNA_GUARDIAN_PIN_BASE: pinBase, LUNA_TEST_BUN_PATH: join(bin, "bun") },
+    })
+
+    expect(result.status, result.stdout + result.stderr).not.toBe(0)
+    expect(existsSync(join(pin, "luna-guardian"))).toBe(true)
+    expect(existsSync(join(pin, ".complete"))).toBe(true)
+  })
+
   // The repro above drives ONLY the `bun build --compile` POSTCONDITION,
   // which was always wrapped by an explicit `|| luna_die` (now `||
   // publish_abort`) even before this slice - it passes identically with the
