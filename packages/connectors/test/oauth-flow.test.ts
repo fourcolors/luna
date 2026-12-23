@@ -236,6 +236,40 @@ describe("client-brokered OAuth flow (mock provider e2e)", () => {
     )
   })
 
+  it("concurrent completeAuth with the same pendingId exchanges the code only once", async () => {
+    const rig = makeRig()
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const svc = yield* ConnectorService
+        const begun = yield* svc.beginAuth({
+          definitionId: "fake-google",
+          label: "x",
+          loopbackPort: 50002,
+        })
+        const state = new URL(begun.authUrl).searchParams.get("state")!
+        const input = { pendingId: begun.pendingId, code: "good-code", state }
+        // Duplicate connector-oauth-code frames run concurrently (detached
+        // fork per WS message): the pending grant must be claimed before
+        // the awaited exchange, or both calls redeem the same code and
+        // the loser mints a refresh token that is dropped unrevoked.
+        const attempt = () =>
+          svc.completeAuth(input).pipe(
+            Effect.map(() => "ok"),
+            Effect.catch((e) => Effect.succeed(e.message)),
+          )
+        const results = yield* Effect.all([attempt(), attempt()], {
+          concurrency: "unbounded",
+        })
+        const exchanges = rig.provider.calls.filter(
+          (c) => c.form["grant_type"] === "authorization_code",
+        )
+        expect(exchanges).toHaveLength(1)
+        expect(results.filter((r) => r === "ok")).toHaveLength(1)
+        expect(results.find((r) => r !== "ok")).toContain("unknown or expired")
+      }).pipe(Effect.provide(rig.layer)),
+    )
+  })
+
   it("expired access token → ONE refresh under concurrent rebuilds (single-flight)", async () => {
     const rig = makeRig()
     await Effect.runPromise(
