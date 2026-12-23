@@ -73,7 +73,10 @@ describe("loadMainMemory", () => {
     const got = loadMainMemory()!
     expect(got.split("\n").length).toBe(MAIN_MEMORY_CAP_LINES)
     expect(got).toContain("line0")
-    expect(got).toContain(`line${MAIN_MEMORY_CAP_LINES - 1}`)
+    // Two of the 200 lines carry the truncation notice.
+    expect(got).toContain(`line${MAIN_MEMORY_CAP_LINES - 3}`)
+    expect(got).not.toContain(`line${MAIN_MEMORY_CAP_LINES - 2}\n`)
+    expect(got).toMatch(/newest entries are hidden/)
     expect(got).not.toContain("line200")
     expect(got).not.toContain("line349")
   })
@@ -95,6 +98,20 @@ describe("loadMainMemory", () => {
 describe("capContent", () => {
   it("no-op when under both caps", () => {
     expect(capContent("a\nb\nc")).toBe("a\nb\nc")
+  })
+
+  it("ends a truncated file with a notice that the newest entries are hidden", () => {
+    const lines = Array.from({ length: 300 }, (_, i) => `* line ${i}`)
+    const got = capContent(lines.join("\n"))
+    const out = got.split("\n")
+    expect(out.length).toBeLessThanOrEqual(MAIN_MEMORY_CAP_LINES)
+    expect(Buffer.byteLength(got, "utf8")).toBeLessThanOrEqual(MAIN_MEMORY_CAP_BYTES)
+    expect(out[0]).toBe("* line 0")
+    expect(out.at(-1)).toMatch(/Showing 198 of 300 lines.*newest entries are hidden/)
+  })
+
+  it("adds no notice when the file fits", () => {
+    expect(capContent("a\nb")).not.toMatch(/WARNING/)
   })
 
   it("respects multi-byte UTF-8 in byte cap accounting", () => {

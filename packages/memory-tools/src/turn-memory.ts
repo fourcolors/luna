@@ -9,6 +9,7 @@ import {
   type MemoryRecord,
   type MemoryRouter,
   type MemoryScopeQuery,
+  isExternalMemory,
 } from "@luna/memory"
 import {
   emitRerankObservability,
@@ -31,7 +32,17 @@ export interface RecallContextOptions {
   readonly maxHits: number
   readonly maxRecordChars: number
   readonly maxTotalChars: number
+  /**
+   * Most records with external provenance (for example Claude Code session
+   * journals) that one turn's recall may carry. External records are long,
+   * numerous, and untrusted, so without a cap they crowd durable facts out of
+   * the few recall slots. memory_search still returns them in full. Omitted
+   * means the default of 1.
+   */
+  readonly maxExternalHits?: number
 }
+
+export const DEFAULT_MAX_EXTERNAL_RECALL_HITS = 1
 
 export const DEFAULT_RECALL_CONTEXT_OPTIONS: RecallContextOptions = {
   maxHits: 5,
@@ -112,6 +123,8 @@ export function packRecallContext(
   // Include delimiters and separating newlines in the total context budget.
   let used = header.join("\n").length + footer.length + 2
   let truncated = false
+  const maxExternalHits = options.maxExternalHits ?? DEFAULT_MAX_EXTERNAL_RECALL_HITS
+  let externalHits = 0
 
   for (const hit of ranked) {
     if (hits.length >= options.maxHits) {
@@ -120,6 +133,8 @@ export function packRecallContext(
     }
     const raw = memoryText(hit.record)
     if (raw === null || raw.length === 0) continue
+    const external = isExternalMemory(hit.record)
+    if (external && externalHits >= maxExternalHits) continue
     const normalized = raw.toLowerCase().replace(/\s+/g, " ")
     if (seen.has(normalized)) continue
     seen.add(normalized)
@@ -135,6 +150,7 @@ export function packRecallContext(
       break
     }
     used += addition
+    if (external) externalHits += 1
     if (clipped.length < raw.length) truncated = true
     hits.push({
       id: hit.record.id,

@@ -58,6 +58,39 @@ describe("turn memory", () => {
     expect(packed?.text.length).toBeLessThanOrEqual(300)
   })
 
+  it("caps external-provenance records so they cannot crowd out durable facts", () => {
+    const journal = (id: string) => ({
+      record: makeRecord({
+        id,
+        namespace: "notes",
+        kind: "episodic",
+        content: { text: `session journal ${id}` },
+        tags: ["claude-code-journal", "external", "untrusted"],
+        provenance: { source: "external" as const },
+      }),
+      score: 0.9,
+    })
+    const fact = {
+      record: makeRecord({
+        id: "fact",
+        namespace: "notes",
+        kind: "semantic",
+        content: { text: "push path for the luna repo" },
+      }),
+      score: 0.5,
+    }
+    const ranked = [journal("j1"), journal("j2"), journal("j3"), fact]
+    const capped = packRecallContext(ranked, { maxHits: 3, maxRecordChars: 200, maxTotalChars: 2_000 })
+    expect(capped?.hits.map((hit) => hit.id)).toEqual(["j1", "fact"])
+    const widened = packRecallContext(ranked, {
+      maxHits: 3,
+      maxRecordChars: 200,
+      maxTotalChars: 2_000,
+      maxExternalHits: 2,
+    })
+    expect(widened?.hits.map((hit) => hit.id)).toEqual(["j1", "j2", "fact"])
+  })
+
   it("drops legacy candidate rows (candidateText-only content) from packed recall", () => {
     // Live DBs may still hold rows written by the deleted turn-capture
     // pipeline: kind "memory-candidate" with content.candidateText and no
