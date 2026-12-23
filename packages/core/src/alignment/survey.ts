@@ -34,15 +34,20 @@
  *       are each touched exactly once. (append's INSERT OR IGNORE and
  *       recordValidation's (at,verdict,via) dedup also self-guard as a backstop.)
  *
- *   (2) PARTIAL-WRITE THEN RETRY (a crash mid-block): writes are LOG-FIRST —
- *       the log row (the declared source of truth, foldable by rebuildState) is
- *       appended with `ewmaAfter` BEFORE the setEwma cache update. So a crash
- *       after the log-append but before setEwma is a *recoverable under-count*:
- *       rebuildState() restores the EWMA from the log. This is at-most-once on
- *       the EWMA cache, recoverable via rebuildState — NOT "moved exactly once
- *       under all faults". A crash BEFORE the log-append leaves no sentinel; a
- *       retry then re-runs cleanly (correct). True single-tx atomicity across
- *       the two stores remains a documented follow-on (spec-delta #5).
+ *   (2) PARTIAL-WRITE THEN RETRY (a crash mid-block): the replay-safe belief
+ *       writes (recordValidation dedup + proposed-status guard) run FIRST,
+ *       then the log row (the declared source of truth, foldable by
+ *       rebuildState) is appended with `ewmaAfter` BEFORE the setEwma cache
+ *       update. So a crash after the log-append but before setEwma is a
+ *       *recoverable under-count*: rebuildState() restores the EWMA from the
+ *       log. This is at-most-once on the EWMA cache, recoverable via
+ *       rebuildState — NOT "moved exactly once under all faults". A crash or
+ *       belief-write failure BEFORE the log-append leaves no sentinel; a
+ *       retry then re-runs cleanly, with the belief writes collapsing via
+ *       their own guards. (Log-first ordering lost the belief side effects
+ *       permanently in that window: the sentinel made the retry skip.)
+ *       True single-tx atomicity across the two stores remains a documented
+ *       follow-on (spec-delta #5).
  *
  * DEVIATION FROM PLAN (Task 5): The plan's processVerdict used a fresh
  * clock.nowMs() for `at`, which breaks idempotency — the EWMA would move twice
@@ -157,7 +162,8 @@ export class Survey extends Context.Service<Survey, SurveyApi>()("luna/Survey") 
             }
 
             // IDEMPOTENCY GUARD: check if this exact (ref, signalKind, at) was already
-            // logged. The log row is the sentinel (written FIRST below), so its presence
+            // logged. The log row is the sentinel (written below, after the
+            // replay-safe belief writes), so its presence
             // means this verdict already fully processed — skip the entire block.
             // This prevents EWMA from moving twice on a retried verdict — the bug the
             // plan's fresh-clock approach would introduce with a real (non-Test) clock.
@@ -173,13 +179,30 @@ export class Survey extends Context.Service<Survey, SurveyApi>()("luna/Survey") 
               ewmaAfter = updateEwma(prev, sig.value)
             }
 
-            // (a) LOG-FIRST: append the ledger row (the declared source of truth,
-            // foldable by rebuildState) BEFORE the EWMA cache update. A crash after
-            // this append but before setEwma is a recoverable under-count
-            // (rebuildState restores the cache from the log); a crash before it leaves
-            // no sentinel so a retry re-runs cleanly. Idempotent via INSERT OR IGNORE
-            // on deterministic id (ref, signalKind, at). scoreDelta stores the
-            // normalized signal value [0,1]; the EWMA does the smoothing.
+            // (a) Per-belief track record FIRST — for belief-bound signals
+            // (belief_validation always; outreach_welcome when beliefId is present).
+            // These writes are replay-safe on their own (recordValidation dedups
+            // on (at, verdict, via); applyActivationPolicy only acts while the
+            // belief is still proposed), so they must land BEFORE the log row:
+            // the log row is the idempotency sentinel, and appending it first
+            // meant a belief-write failure (or crash) after the append left a
+            // sentinel that made every retry skip the verdict — the validation
+            // and activation/retirement were lost permanently.
+            if (sig.beliefId !== undefined && sig.verdict !== undefined) {
+              const validation: BeliefValidation = { at, verdict: sig.verdict, via: sig.via }
+              yield* writer.recordValidation(sig.beliefId, validation)
+              yield* applyActivationPolicy(sig.beliefId, sig.verdict)
+            }
+
+            // (b) Append the ledger row (the declared source of truth, foldable
+            // by rebuildState) BEFORE the EWMA cache update. A crash after this
+            // append but before setEwma is a recoverable under-count
+            // (rebuildState restores the cache from the log); a crash before it
+            // leaves no sentinel so a retry re-runs cleanly, with step (a)
+            // collapsing via its own dedup/status guards. Idempotent via
+            // INSERT OR IGNORE on deterministic id (ref, signalKind, at).
+            // scoreDelta stores the normalized signal value [0,1]; the EWMA
+            // does the smoothing.
             yield* store.append({
               at,
               signalKind: sig.kind,
@@ -188,18 +211,10 @@ export class Survey extends Context.Service<Survey, SurveyApi>()("luna/Survey") 
               ref: sig.ref,
             })
 
-            // (b) Commit the EWMA cache (forward-only fast path; the log above is the
+            // (c) Commit the EWMA cache (forward-only fast path; the log above is the
             // recovery source if this never lands).
             if (ewmaAfter !== null) {
               yield* store.setEwma(ewmaAfter)
-            }
-
-            // (c) Per-belief track record — for belief-bound signals
-            // (belief_validation always; outreach_welcome when beliefId is present).
-            if (sig.beliefId !== undefined && sig.verdict !== undefined) {
-              const validation: BeliefValidation = { at, verdict: sig.verdict, via: sig.via }
-              yield* writer.recordValidation(sig.beliefId, validation)
-              yield* applyActivationPolicy(sig.beliefId, sig.verdict)
             }
           }
         })

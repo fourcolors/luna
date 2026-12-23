@@ -10,6 +10,7 @@ import { AlignmentStore } from "./alignment-store.js"
 import { updateEwma } from "./cadence.js"
 import { Survey } from "./survey.js"
 import type { SurveyVerdict } from "./types.js"
+import { MemoryBackendError } from "../errors.js"
 
 // Reuse the belief-writer test's FakeMemory shape (query supports namespace/kind/since).
 const FakeMemory = (initial: ReadonlyArray<MemoryRecord> = []) =>
@@ -580,5 +581,59 @@ describe("Survey.pendingSurvey (D-LOCK-2/3/4)", () => {
       ),
     )
     expect(out).toBeNull()
+  })
+})
+
+describe("Survey.processVerdict — belief write failure then retry", () => {
+  it("a failed belief write does not leave a sentinel that skips the retry", async () => {
+    const b = makeBeliefRecord({ statement: "retry me", confidence: 0.7, domain: "user", status: "proposed", now: 0 })
+    let puts = 0
+    const FlakyMemory = Layer.effect(
+      MemoryRouterTag,
+      Effect.gen(function* () {
+        const store = yield* Ref.make<Map<string, MemoryRecord>>(new Map([[b.id, b]]))
+        return {
+          put: (rec: MemoryRecord) => {
+            puts += 1
+            return puts === 1
+              ? Effect.fail(new MemoryBackendError({ backend: "fake", op: "put", cause: "transient" }))
+              : Ref.update(store, (m) => new Map(m).set(rec.id, rec))
+          },
+          get: (id: string) => Ref.get(store).pipe(Effect.map((m) => m.get(id) ?? null)),
+          delete: () => Effect.succeed(false),
+          query: (q: MemoryQuery) =>
+            Stream.unwrap(Ref.get(store).pipe(Effect.map((m) =>
+              Stream.fromIterable(Array.from(m.values()).filter((r) =>
+                (q.namespace === undefined || r.namespace === q.namespace) &&
+                (q.kind === undefined || r.kind === q.kind)))))),
+          search: () => { throw new Error("unused") },
+        } as never
+      }),
+    )
+    const v: SurveyVerdict = {
+      itemId: "retry", kind: "belief_validation", ref: b.id, beliefId: b.id,
+      verdict: "confirmed", via: "survey", at: 50,
+    }
+    const out = await Effect.runPromise(
+      provide(
+        Effect.gen(function* () {
+          const survey = yield* Survey
+          yield* survey.processVerdict(v).pipe(Effect.exit) // transient put failure
+          yield* survey.processVerdict(v) // retry must still land belief side effects
+          const mem = yield* MemoryRouterTag
+          const store = yield* AlignmentStore
+          const rec = (yield* mem.get(b.id))!
+          return {
+            status: readBelief(rec).status,
+            history: readBelief(rec).validationHistory.length,
+            logRows: (yield* store.list({})).length,
+          }
+        }),
+        FlakyMemory,
+      ),
+    )
+    expect(out.status).toBe("active")
+    expect(out.history).toBe(1)
+    expect(out.logRows).toBe(1)
   })
 })
