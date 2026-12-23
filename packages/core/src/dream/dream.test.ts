@@ -94,6 +94,35 @@ describe("applyOps", () => {
     expect(out.rows[0]?.appliedAt).toBeNull()
   })
 
+  it("holds a memory_dedup targeting a belief or a non-operator record as 'proposed'", async () => {
+    // gatherInputs only feeds the reasoner operator-namespace memories, so
+    // a target outside that namespace was never shown to the model; a
+    // belief target would bypass the survey gate. Neither may auto-delete.
+    const belief = makeBeliefRecord({ statement: "x", confidence: 0.6, domain: "comms", now: 0 })
+    const foreign: MemoryRecord = { ...rec("foreign-1"), namespace: "someone-else" }
+    const out = await Effect.runPromise(
+      provide(
+        Effect.gen(function* () {
+          const mem = yield* MemoryRouterTag
+          const store = yield* DreamStore
+          yield* applyOps("dream-0-100", [
+            { kind: "memory_dedup", targetId: belief.id, before: null, after: null, rationale: "dup" },
+            { kind: "memory_dedup", targetId: "foreign-1", before: null, after: null, rationale: "dup" },
+          ])
+          return {
+            belief: yield* mem.get(belief.id),
+            foreign: yield* mem.get("foreign-1"),
+            rows: yield* store.list({ dreamId: "dream-0-100" }),
+          }
+        }),
+        FakeMemory([belief, foreign]),
+      ),
+    )
+    expect(out.belief).not.toBeNull()
+    expect(out.foreign).not.toBeNull()
+    expect(out.rows.map((r) => r.status)).toEqual(["proposed", "proposed"])
+  })
+
   it("does NOT apply non-dedup ops; logs them 'proposed' and leaves memory untouched", async () => {
     const out = await Effect.runPromise(
       provide(
