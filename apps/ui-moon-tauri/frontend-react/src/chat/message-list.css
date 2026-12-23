@@ -5,43 +5,12 @@
  * Moved verbatim out of chat.html's inline <style> block as part of the
  * ChatRenderer -> React conversion (stack23 S15) - selectors, declarations,
  * and relative order are otherwise UNCHANGED from the pre-conversion page,
- * so this is a pure relocation, not a redesign. The one deliberate edit is
- * the webkit-scrollbar group just below: it used to be grouped with
- * `.chat-input` (the composer's own textarea, which stays in chat.html and
- * keeps its own copy of that rule) - split here to the message-list-only
- * selectors, with identical declarations, so both keep the same look.
+ * so this is a pure relocation, not a redesign. The scrollbar rules that
+ * used to live here now come from the app-wide rule in vendor/moon-theme.css.
  */
 
-/* Watercolor scrollbar styling for every scrolling region this file owns
-   (`width` covers vertical, `height` covers horizontal - assistant `<pre>`
-   blocks scroll horizontally). Thumbs use the ink-faint token so they work
-   on both paper and dark-paper backgrounds. */
-.chat-messages::-webkit-scrollbar,
-.msg.assistant pre::-webkit-scrollbar,
-.tool-card-input::-webkit-scrollbar,
-.tool-card-output::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-.chat-messages::-webkit-scrollbar-track,
-.msg.assistant pre::-webkit-scrollbar-track,
-.tool-card-input::-webkit-scrollbar-track,
-.tool-card-output::-webkit-scrollbar-track {
-  background: transparent;
-}
-.chat-messages::-webkit-scrollbar-thumb,
-.msg.assistant pre::-webkit-scrollbar-thumb,
-.tool-card-input::-webkit-scrollbar-thumb,
-.tool-card-output::-webkit-scrollbar-thumb {
-  background: var(--ink-faint);
-  border-radius: 3px;
-}
-.chat-messages::-webkit-scrollbar-thumb:hover,
-.msg.assistant pre::-webkit-scrollbar-thumb:hover,
-.tool-card-input::-webkit-scrollbar-thumb:hover,
-.tool-card-output::-webkit-scrollbar-thumb:hover {
-  background: var(--ink-soft);
-}
+/* Scrollbars for .chat-messages, assistant <pre> and tool-card bodies come
+   from the shared ink-wash rule in vendor/moon-theme.css. */
 
 /* Messages Stream */
 .chat-messages {
