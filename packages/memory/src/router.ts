@@ -46,6 +46,35 @@ export interface RouterOptions {
   }
 }
 
+/**
+ * Caps for caller-supplied counts. Internal callers ask for at most a few
+ * dozen search hits (50 for the diagnostic sweep) and a few thousand
+ * query rows (the memory browser's offset+limit over-fetch), so these
+ * bounds sit well above legitimate use.
+ */
+const MAX_SEARCH_TOP_K = 1000
+const MAX_QUERY_LIMIT = 10000
+
+/**
+ * Normalize a caller-supplied count (search topK, query limit) before it
+ * reaches a backend or a slice/take. The WS memory-search frame carries
+ * client-supplied topK unvalidated, and JSON `1e999` parses to Infinity:
+ * a negative count hits JS `slice(0, -1)` semantics (all but the last
+ * row) and SQLite `LIMIT -1` (unlimited), while Infinity/huge values
+ * disable the cap entirely and return the whole store. Non-finite values
+ * fall back (mirroring asClampedInt in apps/server core-apps), fractions
+ * truncate, and the result clamps to [0, max].
+ */
+function normalizeCount(
+  value: number | undefined,
+  fallback: number,
+  max: number,
+): number {
+  const n =
+    value !== undefined && Number.isFinite(value) ? Math.trunc(value) : fallback
+  return Math.min(max, Math.max(0, n))
+}
+
 function matchesPattern(pattern: string, namespace: string): boolean {
   if (pattern === "*") return true
   if (pattern.endsWith(":*")) {
@@ -141,8 +170,31 @@ export function makeRouter(
     })
 
   const query: MemoryRouter["query"] = (q) => {
+    // Normalize the limit before any backend sees it (see
+    // normalizeCount). An unset limit stays uncapped, and an explicit 0
+    // keeps its existing backend-defined contract (see below); a
+    // negative or non-finite limit is invalid input and fails closed
+    // with no rows rather than slice/LIMIT semantics returning the
+    // whole store.
+    // limit < 1 also covers a fractional limit below 1, which would
+    // otherwise normalize to the backend-defined limit-0 contract
+    // (uncapped on in-memory) instead of failing closed. An explicit
+    // integer 0 is the one case that keeps that contract.
+    if (
+      q.limit !== undefined &&
+      q.limit !== 0 &&
+      (!Number.isFinite(q.limit) || q.limit < 1)
+    ) {
+      return Stream.empty
+    }
+    const limit =
+      q.limit === undefined
+        ? undefined
+        : normalizeCount(q.limit, 0, MAX_QUERY_LIMIT)
+    const queryArgs: MemoryQuery =
+      limit === undefined || limit === q.limit ? q : { ...q, limit }
     if (q.namespace !== undefined) {
-      return backendFor(q.namespace).query(q)
+      return backendFor(q.namespace).query(queryArgs)
     }
     // No namespace filter → fan out across all backends and merge.
     // Each backend applies `limit` to its own results, so without a
@@ -155,10 +207,10 @@ export function makeRouter(
     // uncapped, sqlite-vector applies LIMIT 0 and returns no rows), so
     // the router only treats an unset limit as uncapped here and leaves
     // the 0 contract to the backends.
-    const streams = rules.map((r) => r.backend.query(q))
+    const streams = rules.map((r) => r.backend.query(queryArgs))
     const merged = Stream.mergeAll(streams, { concurrency: rules.length })
-    return q.limit
-      ? takeRanked(merged, q.limit, (a, b) => b.updatedAt - a.updatedAt)
+    return limit
+      ? takeRanked(merged, limit, (a, b) => b.updatedAt - a.updatedAt)
       : merged
   }
 
@@ -182,16 +234,22 @@ export function makeRouter(
     })
 
   const search: MemoryRouter["search"] = (args) => {
-    const requestedTopK = args.topK ?? 10
+    // Normalize before the backend or any slice/take sees the count
+    // (see normalizeCount): topK arrives unvalidated from the WS
+    // memory-search frame.
+    const requestedTopK = normalizeCount(args.topK, 10, MAX_SEARCH_TOP_K)
     // Scope is pushed to the backend. Keyed queries and FTS filter by scope
     // in SQL before ranking. The HNSW vector path still ranks globally then
     // prunes by scope (vectorlite limitation), so the 4x over-fetch below
     // mitigates starvation there. The post-filter is a safety net for
     // backends that ignore the scope arg entirely.
-    const backendArgs =
-      args.scope !== undefined
-        ? { ...args, topK: Math.max(requestedTopK * 4, 20) }
-        : args
+    const backendArgs = {
+      ...args,
+      topK:
+        args.scope !== undefined
+          ? Math.max(requestedTopK * 4, 20)
+          : requestedTopK,
+    }
     const inner = ((): Stream.Stream<
       { readonly record: MemoryRecord; readonly score: number },
       MemoryBackendError
