@@ -76,13 +76,24 @@ export async function checkServerUpdate(): Promise<ServerUpdateInfo | null> {
   const current = normalizeServerVersion(getServerVersion() ?? "")
   if (!current) return null
 
-  const res = await fetch(RELEASES_URL, {
-    headers: { Accept: "application/vnd.github+json" },
-  })
-  if (!res.ok) {
-    throw new Error(`GitHub releases API returned ${res.status}`)
+  // Bound the fetch (15s, mirroring control.checkServerUpdate) and keep the
+  // timer armed through the body read, so a stalled GitHub API surfaces as
+  // the caller's soft error state instead of hanging in "checking" forever.
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 15_000)
+  let releases: GitHubRelease[]
+  try {
+    const res = await fetch(RELEASES_URL, {
+      signal: controller.signal,
+      headers: { Accept: "application/vnd.github+json" },
+    })
+    if (!res.ok) {
+      throw new Error(`GitHub releases API returned ${res.status}`)
+    }
+    releases = (await res.json()) as GitHubRelease[]
+  } finally {
+    clearTimeout(timer)
   }
-  const releases = (await res.json()) as GitHubRelease[]
 
   let best: { version: string; tag: string; notes: string | null } | null = null
   for (const r of releases) {
