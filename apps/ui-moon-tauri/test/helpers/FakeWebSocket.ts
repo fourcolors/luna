@@ -100,7 +100,11 @@ export class FakeWebSocket {
   // ── DOM WebSocket surface ────────────────────────────────────────────────
 
   addEventListener(type: string, fn: Listener): void {
-    ;(this.listeners[type] ||= []).push(fn)
+    // The DOM dedupes identical (type, listener) registrations; without
+    // this, code that registers the same handler twice (e.g. on every
+    // reconnect) fires twice per event here but once in production.
+    const list = (this.listeners[type] ||= [])
+    if (!list.includes(fn)) list.push(fn)
   }
 
   removeEventListener(type: string, fn: Listener): void {
@@ -188,12 +192,29 @@ export class FakeWebSocket {
    * and is what scheduleReconnect-style production code is written against.
    */
   simulateDrop(code = 1006, reason = 'simulated drop'): void {
+    // A real socket fires 'close' exactly once. Dropping an already-CLOSED
+    // socket (the classic shape: a reconnect test drops latest() again
+    // because the engine never minted a fresh socket) must fail loudly
+    // instead of running close hooks a second time and false-passing.
+    // CONNECTING is allowed: a connection that fails before open still
+    // ends in a close event.
+    if (this.readyState === FakeWebSocket.CLOSED) {
+      throw new Error(
+        `FakeWebSocket.simulateDrop: socket is already CLOSED (readyState=${this.readyState}) — a real socket fires close exactly once`,
+      )
+    }
     this.readyState = FakeWebSocket.CLOSED
     this.dispatch('close', { code, reason, wasClean: false })
   }
 
   /** Fire a transport error without necessarily closing (mirrors a real 'error' event, which precedes 'close' but is not itself terminal). */
   simulateError(message = 'simulated transport error'): void {
+    // 'error' precedes 'close' on a real socket; it never follows it.
+    if (this.readyState === FakeWebSocket.CLOSED) {
+      throw new Error(
+        `FakeWebSocket.simulateError: socket is already CLOSED (readyState=${this.readyState}) — error precedes close, never follows it`,
+      )
+    }
     this.dispatch('error', { message })
   }
 
@@ -220,7 +241,19 @@ export class FakeWebSocket {
     // event currently being dispatched — that is the DOM's rule, and the
     // two registration halves of this fake should not disagree about it.
     const handler = (this as unknown as Record<string, unknown>)[`on${type}`]
-    for (const fn of (this.listeners[type] || []).slice()) fn.call(this, evt)
+    // DOM dispatch isolates listener exceptions: one throwing listener
+    // does not block later listeners or the on* handler. Collect errors
+    // and surface the first only after every handler has run, so the
+    // failure stays visible to the test without stranding handlers
+    // (e.g. a secret-wipe close hook registered after a throwing one).
+    const errors: unknown[] = []
+    for (const fn of (this.listeners[type] || []).slice()) {
+      try {
+        fn.call(this, evt)
+      } catch (err) {
+        errors.push(err)
+      }
+    }
     // The `on*` property handler fires after the addEventListener
     // listeners, matching the DOM order when the property was assigned
     // after the listeners were registered (the usual shape: listeners at
@@ -228,7 +261,14 @@ export class FakeWebSocket {
     // Both halves are invoked with the socket as `this`, like the DOM:
     // a `function` handler that reads `this` must see the socket, not
     // `undefined` (a bare call in a strict-mode module).
-    if (typeof handler === "function") (handler as (evt: any) => void).call(this, evt)
+    if (typeof handler === "function") {
+      try {
+        ;(handler as (evt: any) => void).call(this, evt)
+      } catch (err) {
+        errors.push(err)
+      }
+    }
+    if (errors.length > 0) throw errors[0]
   }
 
   // ── Static helpers ───────────────────────────────────────────────────────

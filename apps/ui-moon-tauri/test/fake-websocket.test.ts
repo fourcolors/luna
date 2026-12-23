@@ -194,3 +194,71 @@ describe("FakeWebSocket on* property handlers", () => {
     expect(propCalls).toBe(1)
   })
 })
+
+describe("FakeWebSocket terminal-state guards", () => {
+  beforeEach(() => {
+    FakeWebSocket.reset()
+  })
+
+  it("throws on a second simulateDrop instead of firing close twice", () => {
+    const sock = new FakeWebSocket("ws://test")
+    let closes = 0
+    sock.addEventListener("close", () => closes++)
+    sock.simulateOpen()
+    sock.simulateDrop()
+    // A reconnect test that drops latest() twice because no fresh socket
+    // was minted must fail loudly, not run close hooks a second time and
+    // pass as if the engine had reconnected and dropped again.
+    expect(() => sock.simulateDrop()).toThrow(/already CLOSED/)
+    expect(closes).toBe(1)
+  })
+
+  it("throws on simulateError after close (error precedes close, never follows it)", () => {
+    const sock = new FakeWebSocket("ws://test")
+    let errors = 0
+    sock.addEventListener("error", () => errors++)
+    sock.simulateOpen()
+    sock.simulateDrop()
+    expect(() => sock.simulateError()).toThrow(/already CLOSED/)
+    expect(errors).toBe(0)
+  })
+
+  it("still allows simulateError then simulateDrop from CONNECTING (failed connection)", () => {
+    const sock = new FakeWebSocket("ws://test")
+    const seen: string[] = []
+    sock.addEventListener("error", () => seen.push("error"))
+    sock.addEventListener("close", () => seen.push("close"))
+    sock.simulateError()
+    sock.simulateDrop()
+    expect(seen).toEqual(["error", "close"])
+    expect(sock.readyState).toBe(FakeWebSocket.CLOSED)
+  })
+
+  it("dedupes duplicate addEventListener registrations like the DOM", () => {
+    const sock = new FakeWebSocket("ws://test")
+    let calls = 0
+    const fn = () => calls++
+    sock.addEventListener("message", fn)
+    sock.addEventListener("message", fn)
+    sock.simulateOpen()
+    sock.simulateMessage({ type: "hello" })
+    expect(calls).toBe(1)
+  })
+
+  it("a throwing listener does not block later listeners or the on* handler", () => {
+    const sock = new FakeWebSocket("ws://test")
+    const seen: string[] = []
+    sock.addEventListener("close", () => {
+      seen.push("throwing")
+      throw new Error("boom")
+    })
+    sock.addEventListener("close", () => seen.push("after-throw"))
+    sock.onclose = () => seen.push("onclose")
+    sock.simulateOpen()
+    // DOM dispatch isolates listener exceptions; the fake surfaces the
+    // first one only after every handler has run, so the failure stays
+    // visible without stranding later handlers.
+    expect(() => sock.simulateDrop()).toThrow("boom")
+    expect(seen).toEqual(["throwing", "after-throw", "onclose"])
+  })
+})
