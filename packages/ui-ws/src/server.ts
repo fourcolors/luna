@@ -1862,6 +1862,15 @@ export const startUIWebSocketServer = (
         const secretThreads = new Set<string>()
         const registerSecretClient = (threadId: string): void => {
           if (secretBridge === null) return
+          // Message handlers run detached from the connection scope, so a
+          // handler that awaited (e.g. new-thread's createThread) can reach
+          // here after the socket closed and the teardown finalizer above
+          // already ran. Registering then would leave a dead connection as
+          // the thread's secret-entry target with nothing left to unregister
+          // it (and, last-writer-wins, it can overwrite a live reconnected
+          // client's registration): request_secret would prompt a dead
+          // socket and hang to timeout. Only a live socket may register.
+          if (ws.readyState !== ws.OPEN) return
           secretThreads.add(threadId)
           secretBridge.registerClient(threadId, secretConnId, (out) =>
             send(ws, out),
