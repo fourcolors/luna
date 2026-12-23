@@ -30,6 +30,22 @@ export const UNATTENDED_THREAD_TAGS: ReadonlyArray<string> = [
 const isUnattended = (tags: ReadonlyArray<string> | undefined): boolean =>
   (tags ?? []).some((t) => UNATTENDED_THREAD_TAGS.includes(t))
 
+/**
+ * Slack added to the bridge's own rejection deadline beyond the command
+ * timeout sent to the executor. The executor's clock starts later than the
+ * bridge's (frame transit, plus the CLI's approval prompt, which is awaited
+ * before its execution timer is armed) and runs past expiry (SIGTERM, the
+ * 250ms force-kill grace, up to 1s of pipe drain). Arming the bridge timer
+ * for exactly `timeoutMs` therefore rejects essentially every command that
+ * hits its timeout before the executor's `timedOut: true` result (with the
+ * captured partial output) can arrive, and rejects prompt-mode commands
+ * whose approval merely took a while — after which the approved command
+ * still runs, unseen, and its result is dropped. The bridge deadline is a
+ * liveness bound for a client that never answers, not the command timeout;
+ * disconnect/disable already reject in-flight requests immediately.
+ */
+export const LOCAL_SHELL_RESULT_GRACE_MS = 30_000
+
 interface RegisteredClient {
   readonly capability: LocalShellCapabilityFrame
   readonly send: SendLocalShellFrame
@@ -130,7 +146,7 @@ export interface LocalShellBridge {
    * the live registration or reject the live connection's in-flight requests.
    * It does reject the requests dispatched over the DEPARTING connection:
    * that socket is dead, so no result can ever arrive for them, and leaving
-   * them to the bridge timeout (up to 120s) misreports a dead client as a
+   * them to the bridge timeout misreports a dead client as a
    * slow command.
    */
   readonly removeClient: (clientId: string, connId: string) => void
@@ -335,7 +351,7 @@ export const createLocalShellBridge = (): LocalShellBridge => {
       const timer = setTimeout(() => {
         pending.delete(requestId)
         rej(new Error(`local shell request timed out: ${requestId}`))
-      }, input.timeoutMs)
+      }, input.timeoutMs + LOCAL_SHELL_RESULT_GRACE_MS)
 
       pending.set(requestId, {
         threadId: input.threadId,
