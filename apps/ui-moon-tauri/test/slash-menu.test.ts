@@ -619,6 +619,9 @@ describe('SlashMenu (src/chat/SlashMenu.tsx)', () => {
     const pills = () => Array.from(smartBar().querySelectorAll('.sb-item'))
 
     function sendSmartBar(items: any[], threadId = 'thr-1') {
+      // The bar paints only the VIEWED thread's frame; these probes drive
+      // the viewed thread unless a test overrides activeThreadId itself.
+      internals().State.activeThreadId = threadId
       internals().handleFrame({ type: 'smart-bar', threadId, version: 1, items })
     }
 
@@ -728,6 +731,28 @@ describe('SlashMenu (src/chat/SlashMenu.tsx)', () => {
       expect(pill.querySelector('.sb-lbl')!.textContent).toBe('<b>&"')
       expect(pill.querySelector('.sb-val')!.textContent).toBe('<i>tag</i>')
       expect(pill.querySelector('.sb-val')!.querySelector('i')).toBeNull() // never parsed as an element
+    })
+
+    it('a background thread frame does not paint over the viewed thread bar', () => {
+      // Regression: the server re-pushes smart-bar for EVERY subscribed
+      // thread every ~20s, and the handler applied each frame wholesale,
+      // so a background thread's pills replaced the viewed thread's.
+      sendSmartBar([{ id: 'git.worktree', kind: 'info', label: 'branch', value: 'viewed' }], 'thr-1')
+      expect(pills()[0]!.querySelector('.sb-val')!.textContent).toBe('viewed')
+      internals().handleFrame({
+        type: 'smart-bar', threadId: 'thr-2', version: 1,
+        items: [{ id: 'git.worktree', kind: 'info', label: 'branch', value: 'background' }],
+      })
+      expect(pills()).toHaveLength(1)
+      expect(pills()[0]!.querySelector('.sb-val')!.textContent).toBe('viewed')
+      // No thread in view (fresh-conversation surface): a background frame
+      // must not paint there either.
+      internals().State.activeThreadId = null
+      internals().handleFrame({
+        type: 'smart-bar', threadId: 'thr-2', version: 1,
+        items: [{ id: 'git.worktree', kind: 'info', label: 'branch', value: 'background' }],
+      })
+      expect(pills()[0]!.querySelector('.sb-val')!.textContent).toBe('viewed')
     })
 
     it('a malformed frame (items missing/non-array) degrades to an empty, hidden bar without throwing', () => {
