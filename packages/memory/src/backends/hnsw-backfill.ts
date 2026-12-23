@@ -45,24 +45,32 @@ interface MinimalDb {
  * THROWS if the v-table is absent or the extension is not loaded; callers
  * decide how to treat that (the backend disables HNSW; status reports null).
  */
-export function probeHnswPopulation(
+function probeHnswRowids(
   db: MinimalDb,
   dimension: number,
   k: number,
-): number {
+): ReadonlyArray<number> {
   const sample = db
     .query(
       `SELECT embedding FROM memory_vectors WHERE dimension = ${dimension} LIMIT 1`,
     )
     .get() as { embedding: Uint8Array } | null | undefined
-  if (sample?.embedding == null) return 0
+  if (sample?.embedding == null) return []
   const hits = db
     .query(
       `SELECT rowid FROM memory_vectors_hnsw
         WHERE knn_search(embedding, knn_param(?, ?))`,
     )
     .all(sample.embedding, Math.max(1, k)) as Array<{ rowid: number }>
-  return hits.length
+  return hits.map((hit) => hit.rowid)
+}
+
+export function probeHnswPopulation(
+  db: MinimalDb,
+  dimension: number,
+  k: number,
+): number {
+  return probeHnswRowids(db, dimension, k).length
 }
 
 /**
@@ -81,27 +89,59 @@ export function backfillHnswRows(db: MinimalDb, dimension: number): void {
 }
 
 /**
- * Returns `true` when a backfill was performed, `false` when the index was
- * already populated. Detects emptiness with a cheap `k=1` probe; a probe
- * error is treated as empty (best-effort recovery — if the backfill INSERT
- * also throws, the caller's try/catch takes over).
+ * Returns `true` when a backfill was performed, `false` when the graph
+ * already held every source row at `dimension`. A probe error is treated
+ * as empty (best-effort recovery — if the backfill INSERT also throws,
+ * the caller's try/catch takes over).
  *
- * NOTE: this detects emptiness, not completeness — a partially populated
- * graph (≥1 row) is treated as populated. A single INSERT…SELECT is atomic,
- * so partial population is only reachable via a `max_elements` overflow;
- * `luna memory status` surfaces that case via its `indexed=N/M` banner.
+ * Completeness, not just emptiness: a partially populated graph must be
+ * topped up, not served as complete. Partial graphs are reachable on a
+ * plain reopen with no sidecar file — the scope backfill UPDATEs only
+ * scope-less rows before HNSW setup, each UPDATE fires the sync trigger,
+ * and the empty graph ends up seeded with just that subset. A `k=1`
+ * emptiness probe then saw a non-empty graph and skipped the rebuild,
+ * so vec search silently missed every other row. The exhaustive probe
+ * (`k = expected`, see probeHnswPopulation) costs one full recall on
+ * opens that were not already proven populated; only the missing
+ * rowids are inserted, so a partial graph is repaired in place.
  */
 export function backfillHnswIfEmpty(db: MinimalDb, dimension: number): boolean {
-  let population: number
+  const expected = (
+    db
+      .query(
+        `SELECT count(*) AS c FROM memory_vectors WHERE dimension = ${dimension}`,
+      )
+      .get() as { c: number }
+  ).c
+  if (expected === 0) return false
+  let present: ReadonlyArray<number>
   try {
-    population = probeHnswPopulation(db, dimension, 1)
+    present = probeHnswRowids(db, dimension, expected)
   } catch {
     // Probe failed (e.g. extension half-loaded). Treat as empty and attempt
     // the backfill; if that also throws, the caller's try/catch handles it.
-    population = 0
+    present = []
   }
-  if (population > 0) return false
-  backfillHnswRows(db, dimension)
+  if (present.length >= expected) return false
+  if (present.length === 0) {
+    backfillHnswRows(db, dimension)
+    return true
+  }
+  const presentSet = new Set(present)
+  const source = db
+    .query(
+      `SELECT rowid, embedding FROM memory_vectors
+        WHERE dimension = ${dimension}`,
+    )
+    .all() as Array<{ rowid: number; embedding: Uint8Array }>
+  // MinimalDb stays read-shaped for its other callers; the real
+  // bun:sqlite statement behind query() also carries run().
+  const insert = db.query(
+    `INSERT INTO memory_vectors_hnsw(rowid, embedding) VALUES (?, ?)`,
+  ) as unknown as { readonly run: (...p: unknown[]) => unknown }
+  for (const row of source) {
+    if (!presentSet.has(row.rowid)) insert.run(row.rowid, row.embedding)
+  }
   return true
 }
 
