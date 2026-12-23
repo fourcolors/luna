@@ -476,6 +476,24 @@ describe('ComposerConfig (chat.html)', () => {
       expect(sent).toHaveLength(1)
       expect(sent[0]).not.toHaveProperty('effort')
     })
+
+    it('an offline sendNewThread does not wedge the create intent', () => {
+      // Regression: begin() claimed 'attach' before send() silently dropped
+      // the frame offline (agent-section "+" has no connectivity gate), so
+      // no ack could ever settle it and every later "+ New" returned false
+      // for the rest of the session.
+      internals().State.threadCreateIntent = null
+      internals().State.ws = null
+      internals().WebSocketEngine.sendNewThread()
+      expect(internals().State.threadCreateIntent).toBeNull()
+      // Once back online the next mint still begins and goes on the wire.
+      const wireSend = vi.fn()
+      internals().State.ws = { readyState: WebSocket.OPEN, send: wireSend }
+      internals().WebSocketEngine.sendNewThread()
+      expect(internals().State.threadCreateIntent).toBe('attach')
+      expect(wireSend).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(wireSend.mock.calls[0][0])).toMatchObject({ type: 'new-thread' })
+    })
   })
 
   // ─────────────────────────────────────────────────────────────────────────
