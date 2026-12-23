@@ -2383,6 +2383,25 @@ export const startUIWebSocketServer = (
                     // resulting status/list update reaches the client over the
                     // chat subscribe stream (the service publishes onto the
                     // thread's pubsub), so we only route the decision here.
+                    // Malformed-frame guard: the downstream handler is
+                    // `if (decision === "dismiss") {...} // else accept`, so a
+                    // junk decision ("dismissed", "reject", missing) would
+                    // fall through to accept and auto-execute an action the
+                    // operator meant to dismiss. Reject anything that is not
+                    // exactly "accept" or "dismiss" before routing.
+                    if (
+                      typeof frame.threadId !== "string" ||
+                      frame.threadId.length === 0 ||
+                      typeof frame.actionId !== "string" ||
+                      frame.actionId.length === 0 ||
+                      (frame.decision !== "accept" &&
+                        frame.decision !== "dismiss")
+                    ) {
+                      console.error(
+                        "[ui-ws] ignoring malformed suggested-action-respond frame",
+                      )
+                      return
+                    }
                     if (suggestedActions !== null) {
                       yield* suggestedActions
                         .respond({
@@ -2397,6 +2416,24 @@ export const startUIWebSocketServer = (
                   case "fork-proposal-respond": {
                     // Accept (create sibling + open chat) or dismiss a fork
                     // marker. Live updates fan out via threadForks.changes.
+                    // Malformed-frame guard: same else-accept shape as
+                    // suggested-action-respond above — a junk decision would
+                    // claim the proposal, create the child thread, and seed
+                    // it with a live agent turn. Only exact "accept" /
+                    // "dismiss" may reach the handler.
+                    if (
+                      typeof frame.threadId !== "string" ||
+                      frame.threadId.length === 0 ||
+                      typeof frame.proposalId !== "string" ||
+                      frame.proposalId.length === 0 ||
+                      (frame.decision !== "accept" &&
+                        frame.decision !== "dismiss")
+                    ) {
+                      console.error(
+                        "[ui-ws] ignoring malformed fork-proposal-respond frame",
+                      )
+                      return
+                    }
                     if (threadForks !== null) {
                       const result = yield* threadForks
                         .respond({
