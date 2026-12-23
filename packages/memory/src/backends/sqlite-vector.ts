@@ -228,9 +228,15 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
   /**
    * Build a sqlite-vector-backed Layer. Requires `EmbedderService` from
    * environment. `dbPath` can be `":memory:"` for ephemeral databases.
+   *
+   * `opts.exactScanMaxRows` (default 2000): with HNSW on, a namespace/scope
+   * filtered search whose filter matches at most this many rows is ranked
+   * by an exact scan instead of HNSW. Tests lower it to 0 to exercise the
+   * HNSW over-fetch loop without inserting thousands of rows.
    */
   static fromPath(
     dbPath: string,
+    opts: { readonly exactScanMaxRows?: number } = {},
   ): Layer.Layer<
     SqliteVectorBackend,
     MemoryBackendError,
@@ -809,6 +815,28 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
             LIMIT ?`,
         )
 
+        // Row counts for adaptive HNSW over-fetch in rankByVec. The total is
+        // the cap for K (knn with K >= the table size returns every row).
+        // The filtered counts say how many rows the namespace/scope filter
+        // can ever yield: small filtered sets are ranked exactly by a scan
+        // instead of growing K toward the whole table, and larger ones stop
+        // growing K once every in-filter row has been found.
+        const countVecStmt = db.query(`SELECT COUNT(*) AS n FROM memory_vectors`)
+        const countVecByNsStmt = db.query(
+          `SELECT COUNT(*) AS n FROM memory_vectors WHERE namespace = ?`,
+        )
+        const countVecByNsScopeStmt = db.query(
+          `SELECT COUNT(*) AS n FROM memory_vectors v
+            WHERE v.namespace = ? AND ${SCOPE_WHERE("v")}`,
+        )
+        const countVecAllScopeStmt = db.query(
+          `SELECT COUNT(*) AS n FROM memory_vectors v WHERE ${SCOPE_WHERE("v")}`,
+        )
+        // At or below this many in-filter rows, an exact in-process cosine
+        // scan of just those rows is cheaper than an HNSW pass with a large
+        // K, and it has perfect recall.
+        const EXACT_SCAN_MAX_ROWS = opts.exactScanMaxRows ?? 2000
+
         // Phase 27 HNSW prepared statements (only used when hnswEnabled).
         // Vectorlite returns L2² distance; embeddings are L2-normalized
         // upstream so cosine ≈ 1 - distance/2. We bind a Buffer (Float32
@@ -1121,33 +1149,72 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
               queryVec.byteOffset,
               queryVec.byteLength,
             )
-            const k =
-              namespace !== undefined || scope !== undefined
-                ? Math.max(limit * 4, 50)
-                : limit
-            const rows = (
-              scope !== undefined
-                ? namespace !== undefined
-                  ? hnswByNsScopeStmt!.all(
-                      queryBuf,
-                      k,
-                      namespace,
-                      scope.subjectId,
-                      scope.observerId,
-                    )
-                  : hnswAllScopeStmt!.all(
-                      queryBuf,
-                      k,
-                      scope.subjectId,
-                      scope.observerId,
-                    )
-                : namespace !== undefined
-                  ? hnswByNsStmt.all(queryBuf, k, namespace)
-                  : hnswAllStmt.all(queryBuf, k)
-            ) as {
-              id: string
-              distance: number
-            }[]
+            const filtered = namespace !== undefined || scope !== undefined
+            const runHnsw = (k: number) =>
+              (
+                scope !== undefined
+                  ? namespace !== undefined
+                    ? hnswByNsScopeStmt!.all(
+                        queryBuf,
+                        k,
+                        namespace,
+                        scope.subjectId,
+                        scope.observerId,
+                      )
+                    : hnswAllScopeStmt!.all(
+                        queryBuf,
+                        k,
+                        scope.subjectId,
+                        scope.observerId,
+                      )
+                  : namespace !== undefined
+                    ? hnswByNsStmt.all(queryBuf, k, namespace)
+                    : hnswAllStmt.all(queryBuf, k)
+              ) as {
+                id: string
+                distance: number
+              }[]
+            // Adaptive over-fetch: HNSW returns the global top-K before the
+            // namespace/scope WHERE prunes, so a fixed over-fetch can starve
+            // a small or distant namespace (the search returns [] despite
+            // matches existing). Grow K until `limit` in-filter rows are
+            // found or K covers the whole vector table, which guarantees the
+            // same recall as the naive fallback. Unfiltered searches need no
+            // loop: nothing prunes, so K = limit is exact.
+            //
+            // Cost guard: count the in-filter rows first. A small filtered
+            // set is ranked exactly by a scan (cheaper than K near the table
+            // size, and full recall). Otherwise the loop stops as soon as it
+            // has min(limit, in-filter rows), so a filter with fewer rows
+            // than `limit` no longer forces K up to the whole table.
+            let k = filtered ? Math.max(limit * 4, 50) : limit
+            let rows: { id: string; distance: number }[]
+            if (filtered) {
+              const inFilter = (
+                (scope !== undefined
+                  ? namespace !== undefined
+                    ? countVecByNsScopeStmt.get(
+                        namespace,
+                        scope.subjectId,
+                        scope.observerId,
+                      )
+                    : countVecAllScopeStmt.get(scope.subjectId, scope.observerId)
+                  : countVecByNsStmt.get(namespace!)) as { n: number }
+              ).n
+              if (inFilter === 0) return []
+              if (inFilter <= EXACT_SCAN_MAX_ROWS) {
+                return rankNaive(queryVec, namespace, limit, scope)
+              }
+              const target = Math.min(limit, inFilter)
+              const total = (countVecStmt.get() as { n: number }).n
+              rows = runHnsw(k)
+              while (rows.length < target && k < total) {
+                k = Math.min(k * 4, total)
+                rows = runHnsw(k)
+              }
+            } else {
+              rows = runHnsw(k)
+            }
             // L2² → cosine for L2-normalized embeddings. Clamp to [-1, 1]
             // to be safe for tiny floating-point overshoots.
             const scored = rows.map((r) => {
@@ -1162,6 +1229,18 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
           // Fallback: naive in-process cosine over all (or namespace/scope
           // filtered) memory_vectors rows. Hit when extension load failed or
           // runtime is non-bun.
+          return rankNaive(queryVec, namespace, limit, scope)
+        }
+
+        // Exact in-process cosine ranking over the (optionally namespace/
+        // scope filtered) memory_vectors rows. Used as the no-HNSW fallback
+        // and, with HNSW on, for small filtered sets.
+        function rankNaive(
+          queryVec: Float32Array,
+          namespace: string | undefined,
+          limit: number,
+          scope?: MemoryScopeQuery,
+        ): { id: string; score: number }[] {
           const vecRows = (
             scope !== undefined
               ? namespace !== undefined
