@@ -384,6 +384,74 @@ describe("local shell bridge", () => {
     })
   })
 
+  describe("result validation", () => {
+    it("caps oversized stdout/stderr at the executor output limit", async () => {
+      const bridge = createLocalShellBridge()
+      const sent: unknown[] = []
+      bridge.setCapability(cap(), (f) => sent.push(f), CONN)
+      const pending = bridge.request({
+        threadId: "thr_1",
+        command: "yes",
+        timeoutMs: 5_000,
+      })
+      // Every first-party executor caps each stream at 64 KiB, but the frame
+      // is client-authored JSON under a 32 MB WS ceiling: a buggy or
+      // compromised client must not land megabytes in the model context.
+      bridge.acceptResult(
+        result(sentRequestId(sent), "cli_1", {
+          stdout: "a".repeat(64 * 1024 + 1000),
+          stderr: "b".repeat(64 * 1024 + 500),
+        }),
+        "cli_1",
+      )
+      const { result: settled } = await pending
+      expect(settled.stdout).toBe(`${"a".repeat(64 * 1024)}\n[truncated 1000 bytes]`)
+      expect(settled.stderr).toBe(`${"b".repeat(64 * 1024)}\n[truncated 500 bytes]`)
+    })
+
+    it("keeps an executor-truncated stream and its marker intact", async () => {
+      const bridge = createLocalShellBridge()
+      const sent: unknown[] = []
+      bridge.setCapability(cap(), (f) => sent.push(f), CONN)
+      const pending = bridge.request({
+        threadId: "thr_1",
+        command: "yes",
+        timeoutMs: 5_000,
+      })
+      // A full 64 KiB stream plus the executor's own truncation marker is
+      // the legitimate maximum; re-truncating it would mangle the marker.
+      const stdout = `${"a".repeat(64 * 1024)}\n[truncated 99996 bytes]`
+      bridge.acceptResult(
+        result(sentRequestId(sent), "cli_1", { stdout }),
+        "cli_1",
+      )
+      expect((await pending).result.stdout).toBe(stdout)
+    })
+
+    it("settles a malformed result as a failure instead of passing it through", async () => {
+      const bridge = createLocalShellBridge()
+      const sent: unknown[] = []
+      bridge.setCapability(cap(), (f) => sent.push(f), CONN)
+      const pending = bridge.request({
+        threadId: "thr_1",
+        command: "pwd",
+        timeoutMs: 5_000,
+      })
+      bridge.acceptResult(
+        result(sentRequestId(sent), "cli_1", {
+          // Wire JSON is untyped: a non-string stdout must not reach the tool.
+          stdout: 42 as unknown as string,
+        }),
+        "cli_1",
+      )
+      const { result: settled } = await pending
+      expect(settled.approved).toBe(false)
+      expect(settled.exitCode).toBeNull()
+      expect(settled.stdout).toBe("")
+      expect(settled.stderr).toMatch(/malformed local-shell-result/)
+    })
+  })
+
   describe("pending request lifecycle", () => {
     it("rejects a pending request when its client is removed", async () => {
       const bridge = createLocalShellBridge()

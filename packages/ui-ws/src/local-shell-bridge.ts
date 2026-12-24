@@ -46,6 +46,55 @@ const isUnattended = (tags: ReadonlyArray<string> | undefined): boolean =>
  */
 export const LOCAL_SHELL_RESULT_GRACE_MS = 30_000
 
+/**
+ * Per-stream byte cap applied to result frames at the bridge. Every
+ * first-party executor already caps stdout/stderr at 64 KiB (CLI, sandbox,
+ * Moon shell.rs), but the result frame is client-authored JSON under the
+ * WS layer's 32 MB ceiling, and the tool returns both streams verbatim into
+ * the model context. The bridge is the last server-side point that can
+ * enforce the bound the executors promise.
+ */
+export const LOCAL_SHELL_MAX_RESULT_STREAM_BYTES = 64 * 1024
+
+/**
+ * Slack past the cap for an executor's own "\n[truncated N bytes]" marker,
+ * which rides on top of a full 64 KiB stream. Without it the bridge would
+ * re-truncate every legitimately truncated result and mangle the marker.
+ */
+const RESULT_STREAM_MARKER_SLACK_BYTES = 64
+
+const capResultStream = (value: string): string => {
+  const buffer = Buffer.from(value, "utf8")
+  if (
+    buffer.byteLength <=
+    LOCAL_SHELL_MAX_RESULT_STREAM_BYTES + RESULT_STREAM_MARKER_SLACK_BYTES
+  ) {
+    return value
+  }
+  const omitted = buffer.byteLength - LOCAL_SHELL_MAX_RESULT_STREAM_BYTES
+  const kept = buffer
+    .subarray(0, LOCAL_SHELL_MAX_RESULT_STREAM_BYTES)
+    .toString("utf8")
+  return `${kept}\n[truncated ${omitted} bytes]`
+}
+
+/**
+ * Runtime shape check for a result frame. The wire type is a bare cast of
+ * client JSON, so a buggy client can send a numeric stdout or a string
+ * exitCode straight through to the tool result. Mirrors the capability
+ * frame guard in server.ts.
+ */
+const isWellFormedResult = (frame: LocalShellResultFrame): boolean =>
+  typeof frame.approved === "boolean" &&
+  typeof frame.timedOut === "boolean" &&
+  (frame.exitCode === null ||
+    (typeof frame.exitCode === "number" && Number.isFinite(frame.exitCode))) &&
+  typeof frame.stdout === "string" &&
+  typeof frame.stderr === "string" &&
+  typeof frame.durationMs === "number" &&
+  Number.isFinite(frame.durationMs) &&
+  frame.durationMs >= 0
+
 interface RegisteredClient {
   readonly capability: LocalShellCapabilityFrame
   readonly send: SendLocalShellFrame
@@ -397,7 +446,41 @@ export const createLocalShellBridge = (): LocalShellBridge => {
 
     clearTimeout(entry.timer)
     pending.delete(frame.requestId)
-    entry.resolve({ result: frame, dispatchedTo: entry.dispatchedTo })
+    if (!isWellFormedResult(frame)) {
+      // Settle now with a failure the agent can read. Passing the frame
+      // through would hand the tool non-string streams; dropping it would
+      // hang the request to the bridge timeout and misreport a buggy
+      // client as a slow command.
+      entry.resolve({
+        result: {
+          type: "local-shell-result",
+          requestId: frame.requestId,
+          threadId: entry.threadId,
+          clientId: entry.clientId,
+          approved: false,
+          exitCode: null,
+          stdout: "",
+          stderr: "malformed local-shell-result frame from client",
+          durationMs:
+            typeof frame.durationMs === "number" &&
+            Number.isFinite(frame.durationMs) &&
+            frame.durationMs >= 0
+              ? frame.durationMs
+              : 0,
+          timedOut: false,
+        },
+        dispatchedTo: entry.dispatchedTo,
+      })
+      return
+    }
+    entry.resolve({
+      result: {
+        ...frame,
+        stdout: capResultStream(frame.stdout),
+        stderr: capResultStream(frame.stderr),
+      },
+      dispatchedTo: entry.dispatchedTo,
+    })
   }
 
   return { setCapability, removeClient, listTargets, request, acceptResult }
