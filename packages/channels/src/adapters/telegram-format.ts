@@ -71,15 +71,20 @@ const applyInline = (escaped: string): string => {
   let out = escaped
 
   // Code spans first — their contents are opaque to every later pass.
-  // Double-backtick (CommonMark's literal-backtick escape) before single,
-  // trimming the one optional padding space from each end per spec.
-  out = out.replace(/``((?:(?!``)[^\n])+?)``/g, (_m, code: string) => {
+  // Longest delimiter first: triple-backtick spans (a one-line
+  // "```hello```" is an inline span, not a fence — see the fence rule in
+  // markdownToTelegramHtml), then double-backtick (CommonMark's
+  // literal-backtick escape), then single. Each trims the one optional
+  // padding space from each end per spec.
+  const putCodeSpan = (code: string): string => {
     const trimmed =
       code.startsWith(" ") && code.endsWith(" ") && code.trim().length > 0
         ? code.slice(1, -1)
         : code
     return put(`<code>${trimmed}</code>`)
-  })
+  }
+  out = out.replace(/```((?:(?!```)[^\n])+?)```/g, (_m, code: string) => putCodeSpan(code))
+  out = out.replace(/``((?:(?!``)[^\n])+?)``/g, (_m, code: string) => putCodeSpan(code))
   out = out.replace(/`([^`\n]+)`/g, (_m, code: string) => put(`<code>${code}</code>`))
 
   // Links: [text](http…). The URL pattern allows one level of balanced
@@ -132,7 +137,7 @@ const applyInline = (escaped: string): string => {
 /* Block-level conversion                                                      */
 /* -------------------------------------------------------------------------- */
 
-const FENCE_RE = /^\s*(`{3,}|~{3,})\s*(\S*)/
+const FENCE_RE = /^\s*(`{3,}|~{3,})(.*)$/
 const BLOCKQUOTE_RE = /^>(!?)\s?(.*)$/
 const HEADING_RE = /^\s*#{1,6}\s+(.*)$/
 const HR_RE = /^\s*([-*_])\1{2,}\s*$/
@@ -160,13 +165,23 @@ export const markdownToTelegramHtml = (md: string): string => {
     // partial cut mid-block — treat end-of-input as an implicit close so the
     // HTML always parses.
     const fence = line.match(FENCE_RE)
-    if (fence !== null) {
+    // CommonMark: a BACKTICK fence's info string may not contain backticks,
+    // so a one-line "```hello```" is an inline span, not a fence opener.
+    // Treating it as an opener captured "hello```" as the language and
+    // swallowed every following line into the block. Such a line falls
+    // through to the inline passes below. (Tilde fences have no such
+    // restriction: their info may contain backticks and tildes.)
+    const fenceInfo = fence?.[2] ?? ""
+    const isFence =
+      fence !== null &&
+      !((fence[1] ?? "").startsWith("`") && fenceInfo.includes("`"))
+    if (isFence) {
       // Keep the FULL opening run: per CommonMark a closing fence must be
       // at least as long as the opening one, so a ``` line inside a ````
       // block is content, not a closer. (The old .slice(0, 3) let a short
       // run shatter a long block and drop its content.)
-      const marker = fence[1] ?? "```"
-      const lang = fenceLang(fence[2] ?? "")
+      const marker = fence?.[1] ?? "```"
+      const lang = fenceLang(fenceInfo.trim().split(/\s+/)[0] ?? "")
       // A closing fence is a marker run of the SAME char, AT LEAST as long
       // as the opener, with NO info string (CommonMark). The old
       // trim().startsWith(marker) scan treated a "```typescript" line
