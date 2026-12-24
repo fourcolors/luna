@@ -38,10 +38,13 @@ pub(crate) struct LocalShellExecResult {
 
 /// Mirror the CLI's SECRET_ENV_KEY filter so token-ish env vars never leak into a
 /// spawned command. Case-insensitive substring match, same needles as
-/// apps/agent-cli/src/chat/local-shell.ts.
+/// apps/agent-cli/src/chat/local-shell.ts. KEY/DSN/PAT match only as whole
+/// underscore-delimited segments, so MONKEY and KEYBOARD_LAYOUT survive
+/// while AWS_ACCESS_KEY_ID, SENTRY_DSN, and GITHUB_PAT are caught; the
+/// *_URL/*_URI names are connection strings that routinely embed a password.
 fn is_secret_env_key(key: &str) -> bool {
     let k = key.to_ascii_uppercase();
-    const NEEDLES: [&str; 7] = [
+    const NEEDLES: [&str; 10] = [
         "TOKEN",
         "SECRET",
         "PASS",
@@ -49,8 +52,14 @@ fn is_secret_env_key(key: &str) -> bool {
         "AUTH",
         "COOKIE",
         "SESSION",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "MONGODB_URI",
     ];
     if NEEDLES.iter().any(|n| k.contains(n)) {
+        return true;
+    }
+    if k.split('_').any(|seg| matches!(seg, "KEY" | "DSN" | "PAT")) {
         return true;
     }
     k.contains("APIKEY")
@@ -325,10 +334,28 @@ mod tests {
             "SESSION_ID",
             "PRIVATE_KEY",
             "LUNA_UI_WS_TOKEN",
+            "AWS_ACCESS_KEY_ID",
+            "OPENAI_KEY",
+            "DATABASE_URL",
+            "REDIS_URL",
+            "MONGODB_URI",
+            "SENTRY_DSN",
+            "GITHUB_PAT",
         ] {
             assert!(is_secret_env_key(k), "{k} should be treated as secret");
         }
-        for k in ["PATH", "HOME", "LANG", "TERM", "USER", "PWD", "SHELL"] {
+        for k in [
+            "PATH",
+            "HOME",
+            "LANG",
+            "TERM",
+            "USER",
+            "PWD",
+            "SHELL",
+            "MONKEY",
+            "KEYBOARD_LAYOUT",
+            "PATHFINDER",
+        ] {
             assert!(!is_secret_env_key(k), "{k} should NOT be treated as secret");
         }
     }

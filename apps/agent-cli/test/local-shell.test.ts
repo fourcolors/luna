@@ -177,6 +177,32 @@ describe("truncateOutput", () => {
   })
 })
 
+describe("sanitizeLocalCommandEnv", () => {
+  it("strips credential-shaped names beyond the token/secret needles", () => {
+    expect(
+      sanitizeLocalCommandEnv({
+        PATH: "/bin",
+        AWS_ACCESS_KEY_ID: "value",
+        OPENAI_KEY: "value",
+        DATABASE_URL: "value",
+        REDIS_URL: "value",
+        MONGODB_URI: "value",
+        SENTRY_DSN: "value",
+        GITHUB_PAT: "value",
+        // Segment-boundary matching: these merely contain KEY/PAT letters.
+        MONKEY: "banana",
+        KEYBOARD_LAYOUT: "us",
+        PATHFINDER: "ok",
+      }),
+    ).toEqual({
+      PATH: "/bin",
+      MONKEY: "banana",
+      KEYBOARD_LAYOUT: "us",
+      PATHFINDER: "ok",
+    })
+  })
+})
+
 describe("executeLocalCommand", () => {
   let cwd: string
 
