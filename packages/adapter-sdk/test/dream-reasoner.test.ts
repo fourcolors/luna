@@ -212,6 +212,29 @@ describe("DreamReasonerDefault", () => {
     expect((after.content as { domain: string }).domain).toBe("user")
   })
 
+  it("drops non-string evidence entries instead of casting them into the belief record", async () => {
+    const raw = {
+      ...RAW_BELIEF_OP,
+      evidence: [123, null, {}, "", "session:s-1#m-1"],
+    }
+    const ops = await Effect.runPromise(
+      runReason(EMPTY_INPUTS, fakeClientWithResult(JSON.stringify([raw])), FakeMemory()),
+    )
+    const after = ops[0]!.after as MemoryRecord
+    expect((after.content as { evidence: ReadonlyArray<string> }).evidence).toEqual([
+      "session:s-1#m-1",
+    ])
+    expect(after.provenance?.messageIds).toEqual(["session:s-1#m-1"])
+  })
+
+  it("rejects a whitespace-only belief statement", async () => {
+    const raw = { ...RAW_BELIEF_OP, statement: "   " }
+    const exit = await Effect.runPromiseExit(
+      runReason(EMPTY_INPUTS, fakeClientWithResult(JSON.stringify([raw])), FakeMemory()),
+    )
+    expect(exit._tag).toBe("Failure")
+  })
+
   it("parses a well-formed skill_improvement create op", async () => {
     const raw = {
       kind: "skill_improvement",
