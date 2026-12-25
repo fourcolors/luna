@@ -430,6 +430,19 @@ export function buildDreamPrompt(
  * `parseRawOps` (text → JSON.parse → here) and `validateRawOps` (the SDK's
  * schema-validated `structured_output` → here) — so they can never drift.
  */
+/**
+ * Evidence is provenance (message-id strings). The model-output boundary must
+ * not cast unchecked elements into a record typed ReadonlyArray<string>:
+ * non-string entries would be persisted in belief content and provenance.
+ * Degrade by dropping them, never by throwing (a throw fails the whole chunk).
+ */
+function sanitizeEvidence(raw: unknown): ReadonlyArray<string> {
+  if (!Array.isArray(raw)) return []
+  return raw.filter(
+    (e): e is string => typeof e === "string" && e.length > 0,
+  )
+}
+
 function validateRawOpsArray(raw: unknown): ReadonlyArray<RawOp> {
   if (!Array.isArray(raw)) {
     throw new Error("model output is not a JSON array")
@@ -459,7 +472,7 @@ function validateRawOpsArray(raw: unknown): ReadonlyArray<RawOp> {
           if (typeof domain !== "string" || domain.length === 0) {
             throw new Error(`op[${i}] belief_candidate missing domain`)
           }
-          if (typeof statement !== "string" || statement.length === 0) {
+          if (typeof statement !== "string" || statement.trim().length === 0) {
             throw new Error(`op[${i}] belief_candidate missing statement`)
           }
           if (typeof confidence !== "number" || confidence < 0 || confidence > 1) {
@@ -469,7 +482,7 @@ function validateRawOpsArray(raw: unknown): ReadonlyArray<RawOp> {
           return {
             kind: "belief_candidate",
             domain,
-            statement,
+            statement: statement.trim(),
             confidence,
             // NEVER throws. See sanitizeQuestion — a bad question degrades to
             // undefined (the survey falls back to `statement`); it must not be
@@ -485,7 +498,7 @@ function validateRawOpsArray(raw: unknown): ReadonlyArray<RawOp> {
               const q = sanitizeQuestion(op["question"])
               return q !== undefined ? { question: q } : {}
             })(),
-            evidence: Array.isArray(evidence) ? (evidence as ReadonlyArray<string>) : [],
+            evidence: sanitizeEvidence(evidence),
             rationale,
           } satisfies RawBeliefCandidateOp
         } else if (kind === "skill_improvement") {
@@ -533,7 +546,7 @@ function validateRawOpsArray(raw: unknown): ReadonlyArray<RawOp> {
             title: title.trim(),
             detail,
             prompt: prompt.trim(),
-            evidence: Array.isArray(evidence) ? (evidence as ReadonlyArray<string>) : [],
+            evidence: sanitizeEvidence(evidence),
             rationale,
           } satisfies RawSkillImprovementOp
         } else {
