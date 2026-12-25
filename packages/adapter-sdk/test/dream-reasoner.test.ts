@@ -1105,6 +1105,44 @@ describe("resolveBeliefCandidateAfter", () => {
     expect(resolveBeliefCandidateAfter(candidateFor("retired"), candidate)).toBe(candidate)
   })
 
+  it("retired existing with validation history → revival keeps history and prior evidence", () => {
+    const retired = candidateFor("retired")
+    const existing: MemoryRecord = {
+      ...retired,
+      content: {
+        ...(retired.content as Record<string, unknown>),
+        evidence: ["session:old#m-1"],
+        validationHistory: [{ at: 50, verdict: "rejected", via: "survey" }],
+      },
+      provenance: { source: "dream", messageIds: ["session:old#m-1"] },
+    }
+    const fresh = makeBeliefRecord({
+      statement: "Operator prefers terse answers",
+      confidence: 0.85,
+      domain: "comms",
+      evidence: ["session:new#m-2"],
+      status: "proposed",
+      now: 200,
+    })
+    const resolved = resolveBeliefCandidateAfter(existing, fresh)
+    const content = resolved.content as {
+      status: string
+      evidence: ReadonlyArray<string>
+      validationHistory: ReadonlyArray<unknown>
+    }
+    expect(content.status).toBe("proposed")
+    // The survey only asks beliefs with an empty validationHistory, so wiping
+    // it on revival re-asks a claim the operator already rejected.
+    expect(content.validationHistory).toEqual([
+      { at: 50, verdict: "rejected", via: "survey" },
+    ])
+    expect(content.evidence).toEqual(["session:old#m-1", "session:new#m-2"])
+    expect(resolved.provenance?.messageIds).toEqual([
+      "session:old#m-1",
+      "session:new#m-2",
+    ])
+  })
+
   it("active existing → the EXISTING record (never demotes, never wipes history)", () => {
     const existing = candidateFor("active")
     const candidate = candidateFor("proposed")
