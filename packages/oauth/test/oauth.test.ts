@@ -119,6 +119,43 @@ describe("OAuthClient — wire format against a mock provider", () => {
     })
   })
 
+  it("exchange surfaces the provider-granted scope; absent scope stays undefined", async () => {
+    const exchangeWith = (payload: unknown) =>
+      Effect.runPromise(
+        makeOAuthClient(mockFetch(200, payload)).exchange({
+          tokenEndpoint: "https://oauth2.example.test/token",
+          clientId: "cid",
+          code: "auth-code-1",
+          verifier: "verifier-1",
+          redirectUri: "http://127.0.0.1:49152/callback",
+        }),
+      )
+    // Granular consent: the provider granted a subset of what was asked.
+    const partial = await exchangeWith({
+      access_token: "at-1",
+      refresh_token: "rt-1",
+      expires_in: 3599,
+      scope: "scope.a  scope.c",
+    })
+    expect(partial.grantedScopes).toEqual(["scope.a", "scope.c"])
+    // RFC 6749 §5.1: scope is OPTIONAL when identical to the request —
+    // absence must not be read as "granted nothing".
+    const absent = await exchangeWith({
+      access_token: "at-1",
+      refresh_token: "rt-1",
+      expires_in: 3599,
+    })
+    expect(absent.grantedScopes).toBeUndefined()
+    // Present but empty IS "granted nothing".
+    const empty = await exchangeWith({
+      access_token: "at-1",
+      refresh_token: "rt-1",
+      expires_in: 3599,
+      scope: "",
+    })
+    expect(empty.grantedScopes).toEqual([])
+  })
+
   it("refresh posts the refresh_token grant; omits client_secret when absent", async () => {
     const client = makeOAuthClient(
       mockFetch(200, { access_token: "at-2", expires_in: 100 }),

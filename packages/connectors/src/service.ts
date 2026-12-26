@@ -691,13 +691,29 @@ export const ConnectorServiceLayer = (
               // ~/.luna/.env entry; the default label keeps the historical
               // per-definition var (pre-C1 rows untouched).
               const secretRef = yield* oauth.storeSecret(varName, refreshToken)
+              // Record what the provider GRANTED, not what was requested:
+              // granular consent can grant a subset, and recording the
+              // request would claim access the token does not have.
+              // Absent scope in the token response means granted ==
+              // requested (RFC 6749 §5.1); provider extras beyond the
+              // request are dropped so grantedScopes stays within the
+              // definition's capability scopes.
+              const requestedScopes = scopesForCapabilities(
+                definition,
+                pending.capabilityIds,
+              )
+              const providerScopes = tokens.grantedScopes
+              const grantedScopes =
+                providerScopes === undefined
+                  ? requestedScopes
+                  : requestedScopes.filter((s) => providerScopes.includes(s))
               const instance: ConnectorInstance = {
                 id: crypto.randomUUID(),
                 definitionId: definition.id,
                 label: pending.label,
                 status: "connected",
                 secretRef,
-                grantedScopes: scopesForCapabilities(definition, pending.capabilityIds),
+                grantedScopes,
                 accountKind: `connector-${definition.id}`,
                 createdAt: now,
                 lastHealthyAt: now,
