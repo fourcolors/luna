@@ -114,4 +114,31 @@ describe("FakeShellExecutor", () => {
     expect(result.code).toBe(42)
     expect(result.stdout).toBe("default-out")
   })
+
+  it("pathExists sees files added or written through the fake", async () => {
+    const exe = new FakeShellExecutor()
+    exe.addFile("/seeded", "x")
+    await exe.writeFile("/written", "y")
+    expect(await exe.pathExists("/seeded")).toBe(true)
+    expect(await exe.pathExists("/written")).toBe(true)
+  })
+
+  it("exec results are copies, not the stored response objects", async () => {
+    const exe = new FakeShellExecutor()
+    exe.addResponse(["git"], { code: 0, stdout: "clean\n", stderr: "", timedOut: false })
+    const first = await exe.exec({ argv: ["git", "status"] })
+    ;(first as { stdout: string }).stdout = "mutated"
+    const second = await exe.exec({ argv: ["git", "status"] })
+    expect(second.stdout).toBe("clean\n")
+    const fallback = await exe.exec({ argv: ["other"] })
+    ;(fallback as { stdout: string }).stdout = "mutated"
+    expect((await exe.exec({ argv: ["other"] })).stdout).toBe("")
+  })
+
+  it("addResponse rejects an empty argv instead of matching every command", () => {
+    const exe = new FakeShellExecutor()
+    expect(() =>
+      exe.addResponse([], { code: 0, stdout: "", stderr: "", timedOut: false }),
+    ).toThrow(/empty/)
+  })
 })
