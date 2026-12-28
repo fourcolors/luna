@@ -72,20 +72,16 @@
 
 name: CI
 
-# TRIGGERS + CONCURRENCY (see #556). These two blocks are load-bearing on a
-# single self-hosted runner - `runs-on: [self-hosted, Linux, X64, luna-ci]` below means
-# every run here SERIALIZES, so a duplicate run is not a free parallel run,
-# it is queue time taken from the next PR.
+# TRIGGERS + CONCURRENCY (see #556).
 #
 # `push` is scoped to master on purpose. A bare `push:` alongside `pull_request:`
 # ran the whole suite TWICE on byte-identical content for every PR branch - a
 # 100-run sample (2026-08-13..22) had 37 of 62 distinct head_shas running under
-# both events, burning 28.7h of runner wall-clock and pushing p90 run latency to
-# 377 min, nearly all of it queue wait. PR branches stay covered by the
-# `pull_request` run, which is the better of the two anyway: it tests the MERGE
-# ref, i.e. what master will actually look like. Scoping to master also stops
-# this workflow firing on `moon-v*` tag pushes, which release-moon.yml already
-# owns and which point at a commit master has tested.
+# both events. PR branches stay covered by the `pull_request` run, which is the
+# better of the two anyway: it tests the MERGE ref, i.e. what master will
+# actually look like. Scoping to master also stops this workflow firing on
+# `moon-v*` tag pushes, which release-moon.yml already owns and which point at a
+# commit master has tested.
 on:
   push:
     branches: [master]
@@ -108,20 +104,13 @@ permissions:
 
 jobs:
   ci:
-    # Selected by a ROLE label (`luna-ci`), never the box's name, to keep the
-    # host's name out of a public repository. The role label is required now,
-    # not just when a second runner exists: this org has more than one
-    # self-hosted Linux x64 runner, and the bare capability triple
-    # [self-hosted, Linux, X64] would match any of them the moment one is
-    # registered to this repo.
-    #
     # MEMORY: `tsc -p apps/agent-cli/tsconfig.json` used to peak above 8 GB
     # (OOM-killed at 8 GB, and at about 15 GB on a 16 GB box) because its
     # tsconfig set `preserveSymlinks: true` against bun's symlinked
     # node_modules/.bun store (#765). It now sets `preserveSymlinks: false`
     # EXPLICITLY - with TypeScript 7.0.2, leaving the option unset blew up the
     # same way - and the step peaks under 1 GB in about a second.
-    runs-on: [self-hosted, Linux, X64, luna-ci]
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -276,12 +265,10 @@ jobs:
 
       # Surfaced, NON-BLOCKING: the host-environment suites (see the
       # HOST_ENV_TESTS note in vitest.config.ts). They shell out to the ops
-      # scripts, which read the host. Note this runner IS a real Luna
-      # deployment host, so guardian/update-server see genuine profile state
-      # and fail with "already adopted stable" - they are reading the machine,
-      # not a fixture. Kept visible so the coverage is not forgotten, and
-      # deliberately NOT folded back into the gate above; carrying them there
-      # is what kept the whole suite non-blocking.
+      # scripts, which read the host, not a fixture. Kept visible so the
+      # coverage is not forgotten, and deliberately NOT folded back into the
+      # gate above; carrying them there is what kept the whole suite
+      # non-blocking.
       - name: Test — host-env suites (non-blocking)
         continue-on-error: true
         run: bun run test:hostenv
@@ -301,12 +288,12 @@ jobs:
       # keychain-helper.test.ts already carries the same `_platform` injection
       # + `it.skipIf(process.platform !== "darwin")` fix gate 6's own history
       # note above describes - a Linux runner skips that one case, it does not
-      # fail it. Verified on THIS runner (the evidence that actually justifies
+      # fail it. Verified on Linux (the evidence that actually justifies
       # a Linux-runner promotion) at 1766 pass / 3 skip / 0 fail across the two
       # most recent green runs in this branch's own ancestry - runs 30971646491
       # (ed538ef6) and 30971649021 (master 2c7b3915); the 2 skips beyond the
       # local run's 1 are the darwin-gated keychain-helper.test.ts:220 case
-      # this runner does not hit plus the env-gated OnePasswordSecretProvider
+      # Linux does not hit plus the env-gated OnePasswordSecretProvider
       # live test (OP_SERVICE_ACCOUNT_TOKEN unset). Locally verified at
       # 1768 pass / 1 skip (bun-only vectorlite variant, not platform-gated)
       # / 0 fail.
@@ -323,11 +310,9 @@ jobs:
   # automated guard. It was caught when a repo-wide rename touched three .rs
   # files, CI went green, and running cargo by hand found a missed identifier.
   #
-  # It is a SEPARATE job on macOS because it cannot run on the self-hosted
-  # Linux runner: Cargo.toml gates objc2 / objc2-app-kit / objc2-web-kit /
-  # objc2-av-foundation behind cfg(target_os = "macos") and five source files
-  # use them. macos-14 also matches release-moon.yml, i.e. the platform Moon
-  # actually ships from. Actions minutes are free on public repos.
+  # It is a SEPARATE job on macOS because it cannot run on Linux: Cargo.toml
+  # gates objc2 / objc2-app-kit / objc2-web-kit / objc2-av-foundation behind
+  # cfg(target_os = "macos") and five source files use them.
   #
   # The frontend build is NOT optional: tauri's generate_context!() macro
   # resolves frontendDist at COMPILE time and panics with "the path doesn't
@@ -335,7 +320,7 @@ jobs:
   # cargo.
   # ==========================================================================
   moon-rust:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
