@@ -77,6 +77,55 @@ describe("widget-summon-bridge", () => {
     expect(r.ok).toBe(false)
     expect(r.message).toContain("connection failed")
   })
+
+  it("falls back to the previous announcer when the last one disconnects", () => {
+    const sentA: Array<WidgetOpenFrame | OpenArtifactWidgetFrame> = []
+    const sentB: Array<WidgetOpenFrame | OpenArtifactWidgetFrame> = []
+    const b = createWidgetSummonBridge()
+    b.registerClient("a", (f) => sentA.push(f), DIR)
+    b.registerClient("b", (f) => sentB.push(f), [
+      { kind: "settings.other", title: "Other", description: "Other panel" },
+    ])
+    expect(b.directory().map((w) => w.kind)).toEqual(["settings.other"])
+
+    // B (the last announcer) disconnects while A is still connected and
+    // never re-announces: A becomes current again instead of the bridge
+    // going empty.
+    b.unregisterClient("b")
+    expect(b.directory().map((w) => w.kind)).toEqual([
+      "settings.voice",
+      "settings.updates",
+    ])
+    expect(b.open("settings.voice").ok).toBe(true)
+    expect(sentA).toHaveLength(1)
+    expect(sentB).toHaveLength(0)
+    expect(b.openArtifact("widget:x", "X", "widget").ok).toBe(true)
+    expect(sentA).toHaveLength(2)
+
+    // Once A also disconnects the bridge is empty again.
+    b.unregisterClient("a")
+    expect(b.directory()).toEqual([])
+    expect(b.open("settings.voice").ok).toBe(false)
+  })
+
+  it("re-announcing replaces that client's slot, not a duplicate", () => {
+    const sentA: WidgetOpenFrame[] = []
+    const b = createWidgetSummonBridge()
+    b.registerClient("a", (f) => sentA.push(f), DIR)
+    b.registerClient("b", () => {}, DIR)
+    // A re-announces (e.g. directory changed) and becomes current again.
+    b.registerClient("a", (f) => sentA.push(f), DIR)
+    expect(b.open("settings.voice").ok).toBe(true)
+    expect(sentA).toHaveLength(1)
+    // A disconnecting must fall back to B once, not to a stale A entry.
+    b.unregisterClient("a")
+    expect(b.directory().map((w) => w.kind)).toEqual([
+      "settings.voice",
+      "settings.updates",
+    ])
+    b.unregisterClient("b")
+    expect(b.directory()).toEqual([])
+  })
 })
 
 describe("widget-summon-bridge — openArtifact (content tier)", () => {
