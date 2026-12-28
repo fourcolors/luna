@@ -487,6 +487,58 @@ describe("UIWebSocketServer (chat routing)", () => {
     }
   })
 
+  it("list-threads with a malformed limit falls back to the default page", async () => {
+    rig = await startChatRig()
+    // Seed one real thread (typed in, so it survives the empty-thread filter).
+    await driveSequence(
+      rig.url,
+      [
+        {
+          waitFor: (f) => f.type === "hello",
+          thenSend: () => [
+            { type: "new-thread", model: "claude-test", title: "alpha" },
+          ],
+        },
+        {
+          waitFor: (f) => f.type === "thread-snapshot",
+          thenSend: (snap) =>
+            snap.type === "thread-snapshot"
+              ? [{ type: "user-message", threadId: snap.threadId, text: "hi" }]
+              : [],
+        },
+      ],
+      64,
+      5000,
+      (f) => f.type === "user-accepted",
+    )
+    // A malformed limit used to reach the store verbatim: against the
+    // production SQLite store LIMIT 1.5 / Infinity throws a datatype-
+    // mismatch defect (no thread-list reply at all) and LIMIT -1 means
+    // "unlimited"; against slice-based stores 0/-1 silently return an
+    // empty page. The frame boundary must clamp like
+    // workflow-runs-request does: invalid -> default, huge -> capped.
+    for (const limit of [0, -1, 1.5, Number.MAX_SAFE_INTEGER]) {
+      const frames = await driveSequence(
+        rig.url,
+        [
+          {
+            waitFor: (f) => f.type === "hello",
+            thenSend: () => [{ type: "list-threads", limit }],
+          },
+        ],
+        64,
+        5000,
+        (f) => f.type === "thread-list",
+      )
+      const list = frames.find((f) => f.type === "thread-list")
+      expect(list).toBeDefined()
+      if (list?.type === "thread-list") {
+        expect(list.threads.some((t) => t.title === "alpha")).toBe(true)
+        expect(list.threads.length).toBeLessThanOrEqual(200)
+      }
+    }
+  })
+
   it("user-message to unknown thread surfaces assistant-error kind:'unknown-thread'", async () => {
     rig = await startChatRig()
     // ChatService emits a ChatUnknownThread obs event on the same path as
