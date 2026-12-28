@@ -1747,6 +1747,14 @@ describe("repairSplitFences", () => {
     expect(repairSplitFences(chunks)).toEqual(["```\ncode\n```", "plain"])
   })
 
+  it("does not treat a one-line triple-backtick span as an open fence", () => {
+    // CommonMark: a backtick fence's info string may not contain backticks.
+    // "```hello```" is an inline span; treating it as an opener made repair
+    // append a closer here and reopen a bogus block in the next chunk.
+    const chunks = ["```hello```\nnext line", "plain"]
+    expect(repairSplitFences(chunks)).toEqual(chunks)
+  })
+
   it("repairs tilde fences with tilde markers", () => {
     const chunks = ["intro\n~~~\ncode start", "code end\n~~~\ndone"]
     const repaired = repairSplitFences(chunks)

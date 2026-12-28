@@ -237,14 +237,20 @@ const FENCE_MARKER_LEN = 3
  * Parse one line as a CommonMark code fence, or null if it is not one.
  *
  * A fence line is a run of 3+ backticks or tildes at (optionally indented)
- * line start; everything after the run is the info string.
+ * line start; everything after the run is the info string. Per CommonMark
+ * a backtick fence's info string may not contain backticks, so a one-line
+ * "```hello```" is an inline span, not a fence — without this check chunk
+ * repair treated it as an opener and appended/reopened bogus fences.
+ * (Tilde fences have no such restriction.)
  */
 const parseFenceLine = (line: string): OpenFence | null => {
   const m = line.match(/^\s*(`{3,}|~{3,})(.*)$/)
   if (m === null) return null
+  const info = (m[2] ?? "").trim()
+  if ((m[1] ?? "").startsWith("`") && info.includes("`")) return null
   return {
     marker: (m[1] ?? "").startsWith("`") ? "```" : "~~~",
-    info: (m[2] ?? "").trim(),
+    info,
     length: (m[1] ?? "").length,
   }
 }
