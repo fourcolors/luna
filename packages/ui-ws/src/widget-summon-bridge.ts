@@ -16,7 +16,10 @@
  *   - Last-announcer-wins, mirroring the secret-request bridge's
  *     last-subscriber model: with one Moon app connected (the normal case)
  *     that is simply "the Moon"; a second host taking over is the same
- *     user-visible model as secret entry.
+ *     user-visible model as secret entry. Announcers form a stack: when
+ *     the current host disconnects, the previous still-connected announcer
+ *     becomes current again (it never re-announces, so forgetting it would
+ *     leave the bridge empty while a capable host is still connected).
  *   - Fire-and-forget: `open` resolves as soon as the frame is handed to the
  *     socket. Whether the window actually appeared is the host's concern;
  *     the singleton/registry behavior makes the operation idempotent.
@@ -46,7 +49,7 @@ export interface WidgetSummonBridge {
     send: SendWidgetFrame,
     widgets: ReadonlyArray<WidgetDirectoryEntry>,
   ) => void
-  /** A client disconnected; forget it (and its directory if it was current). */
+  /** A client disconnected; forget it, falling back to the previous announcer. */
   readonly unregisterClient: (clientId: string) => void
   /** The current directory ([] when no host is connected). */
   readonly directory: () => ReadonlyArray<WidgetDirectoryEntry>
@@ -90,8 +93,11 @@ interface Registrant {
 const MAX_PENDING_OPENS = 8
 
 export const createWidgetSummonBridge = (): WidgetSummonBridge => {
-  let current: Registrant | null = null
-  // Open-artifact intents issued while current===null, keyed by artifactId
+  // Announcer stack, most recent last; the current host is the top.
+  const registrants: Registrant[] = []
+  const current = (): Registrant | null =>
+    registrants.length > 0 ? registrants[registrants.length - 1]! : null
+  // Open-artifact intents issued while no host is connected, keyed by artifactId
   // (insertion-ordered; re-opening the same id keeps only the latest frame).
   // Flushed exactly once to the next host that registers, then cleared — a
   // second registerClient with no new opens in between replays nothing.
@@ -104,7 +110,12 @@ export const createWidgetSummonBridge = (): WidgetSummonBridge => {
           !!w && typeof w.kind === "string" && w.kind.length > 0 &&
           typeof w.title === "string" && typeof w.description === "string",
       )
-      current = { clientId, send, widgets: sane }
+      // Re-announcing replaces this client's earlier slot (and moves it to
+      // the top) rather than stacking a duplicate that would resurface as
+      // a stale fallback after disconnect.
+      const existing = registrants.findIndex((r) => r.clientId === clientId)
+      if (existing >= 0) registrants.splice(existing, 1)
+      registrants.push({ clientId, send, widgets: sane })
       // Replay any opens that were issued while no host was connected (a Moon
       // mid-turn reconnect is the common case). Flush in issue order, then
       // clear so a later reconnect doesn't re-pop the same windows. A throwing
@@ -123,31 +134,32 @@ export const createWidgetSummonBridge = (): WidgetSummonBridge => {
       }
     },
     unregisterClient(clientId) {
-      if (current && current.clientId === clientId) {
-        current = null
-      }
+      const idx = registrants.findIndex((r) => r.clientId === clientId)
+      if (idx >= 0) registrants.splice(idx, 1)
     },
     directory() {
-      return current ? current.widgets : []
+      const host = current()
+      return host ? host.widgets : []
     },
     open(kind, params) {
-      if (!current) {
+      const host = current()
+      if (!host) {
         return {
           ok: false,
           message:
             "No widget-capable client is connected (the Luna Moon app announces its widgets when it connects).",
         }
       }
-      const known = current.widgets.some((w) => w.kind === kind)
+      const known = host.widgets.some((w) => w.kind === kind)
       if (!known) {
-        const kinds = current.widgets.map((w) => w.kind).join(", ")
+        const kinds = host.widgets.map((w) => w.kind).join(", ")
         return {
           ok: false,
           message: `Unknown widget kind "${kind}". Available: ${kinds || "(none)"}`,
         }
       }
       try {
-        current.send({
+        host.send({
           type: "widget-open",
           kind,
           ...(params && Object.keys(params).length > 0 ? { params } : {}),
@@ -164,7 +176,8 @@ export const createWidgetSummonBridge = (): WidgetSummonBridge => {
         title,
         kind,
       }
-      if (!current) {
+      const host = current()
+      if (!host) {
         // No host right now (e.g. Moon mid-reconnect during a long turn). Buffer
         // the intent so the next host to announce pops it, rather than dropping
         // it silently. Dedup by id (keep the latest frame, move to newest) and
@@ -184,7 +197,7 @@ export const createWidgetSummonBridge = (): WidgetSummonBridge => {
         }
       }
       try {
-        current.send(frame)
+        host.send(frame)
         return { ok: true, message: `Asked the app to open "${title}".` }
       } catch {
         return { ok: false, message: "The widget host connection failed mid-send." }
