@@ -2962,6 +2962,47 @@ describe("forum-topic session scoping", () => {
     expect(received[1]?.metadata?.["messageThreadId"]).toBe(502)
   })
 
+  it("dispatches topics concurrently: slow work in one topic does not block another", async () => {
+    // Each forum topic is its own Luna thread, so the per-chat FIFO dispatch
+    // chain must key on threadingKey, not channelId. Keyed on channelId, a
+    // slow handler (e.g. a media download) in topic A serialized topic B
+    // behind it even though the topics share no conversation state.
+    // Same-topic order must still hold: "topic A follow-up" queues behind
+    // the slow topic A message.
+    const slowA = makeTextUpdate({
+      chatId: 700, updateId: 13010, text: "slow topic A",
+      isForum: true, isTopicMessage: true, messageThreadId: 501,
+    })
+    const followUpA = makeTextUpdate({
+      chatId: 700, updateId: 13011, text: "topic A follow-up",
+      isForum: true, isTopicMessage: true, messageThreadId: 501,
+    })
+    const fastB = makeTextUpdate({
+      chatId: 700, updateId: 13012, text: "fast topic B",
+      isForum: true, isTopicMessage: true, messageThreadId: 502,
+    })
+    const { transport } = makeFakeTransport([{ ok: true, result: [slowA, followUpA, fastB] }])
+    const received: string[] = []
+    const adapter = makeTelegramAdapter({ id: "tg-forum-fifo", httpTransport: transport })
+    adapter.setMessageHandler((msg) =>
+      msg.text === "slow topic A"
+        ? Effect.sleep("300 millis").pipe(
+            Effect.andThen(Effect.sync(() => { received.push(msg.text) })),
+          )
+        : Effect.sync(() => { received.push(msg.text) }),
+    )
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(Effect.scoped(adapter.start()))
+        yield* Effect.sleep("700 millis")
+        yield* Fiber.interrupt(fiber)
+      }),
+    )
+
+    expect(received).toEqual(["fast topic B", "slow topic A", "topic A follow-up"])
+  })
+
   it("leaves a non-forum group's threadingKey unchanged (plain chat id)", async () => {
     const update = makeTextUpdate({ chatId: -800, chatType: "supergroup", updateId: 13100, text: "hi" })
     const { transport } = makeFakeTransport([{ ok: true, result: [update] }])

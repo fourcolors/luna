@@ -52,9 +52,10 @@
  * media (voice, video, GIFs, unrecognized file types) gets a user-facing
  * explanation instead of a silent drop, restricted to DMs for ambient group
  * media; stickers are dropped silently. Downloads run off the poll fiber
- * behind a small semaphore, and dispatch is per-chat FIFO: same-chat messages
- * reach the handler in arrival order (a follow-up text queues behind its
- * PDF's download) while different chats stay fully concurrent.
+ * behind a small semaphore, and dispatch is per-threading-key FIFO:
+ * same-thread messages reach the handler in arrival order (a follow-up text
+ * queues behind its PDF's download) while different chats — and different
+ * forum topics within one chat — stay fully concurrent.
  *
  * ## Outbound — stream-edit
  *
@@ -125,7 +126,7 @@
  * ## Tap-to-stop inline button
  *
  * `allowed_updates` includes "callback_query". Button taps are handled
- * OUTSIDE the per-chat FIFO chain (chatChains) — a stop must never queue
+ * OUTSIDE the per-thread FIFO chain (dispatchChains) — a stop must never queue
  * behind the turn it interrupts. Every callback is answered immediately
  * (Telegram expires an unanswered one after ~10s); the tapper is then
  * re-checked through the SAME allowlist messages use (callback_data is
@@ -993,22 +994,26 @@ export const makeTelegramAdapter = (config: TelegramAdapterConfig): ChannelAdapt
   // into unbounded parallel 20 MB downloads (it degrades to queuing instead).
   const downloadSemaphore = Semaphore.makeUnsafe(3)
 
-  // Per-chat FIFO dispatch. Media units run off the poll fiber (so downloads
-  // never starve other chats), but messages for the SAME chat must reach the
-  // handler in arrival order — "here's the PDF" followed by "please summarize
-  // it" must not deliver the text before the attachment. Each chat keeps a
-  // chain of fibers: a new unit awaits the previous one, so same-chat order
-  // is strict while different chats stay fully concurrent. Entries are
-  // removed when their chain drains, so the map stays bounded by the number
-  // of chats with in-flight work.
-  const chatChains = new Map<string, Fiber.Fiber<void, never>>()
-  const dispatchChained = (chatId: string, unit: Effect.Effect<void>): void => {
+  // Per-threading-key FIFO dispatch. Media units run off the poll fiber (so
+  // downloads never starve other chats), but messages for the SAME thread
+  // must reach the handler in arrival order — "here's the PDF" followed by
+  // "please summarize it" must not deliver the text before the attachment.
+  // The chain keys on threadingKey, NOT channelId: each forum topic is its
+  // own Luna thread, so a slow download in one topic must not serialize an
+  // unrelated topic in the same chat behind it. (For non-forum chats
+  // threadingKey IS the chat id, so their behavior is unchanged.) Each key
+  // keeps a chain of fibers: a new unit awaits the previous one, so
+  // same-thread order is strict while different threads stay fully
+  // concurrent. Entries are removed when their chain drains, so the map
+  // stays bounded by the number of threads with in-flight work.
+  const dispatchChains = new Map<string, Fiber.Fiber<void, never>>()
+  const dispatchChained = (chainKey: string, unit: Effect.Effect<void>): void => {
     const safeUnit = unit.pipe(
       Effect.catchCause((cause) =>
         Effect.sync(() => {
           try {
             console.warn(
-              `[luna/channels] telegram: dispatch unit failed for chat=${chatId}: ` +
+              `[luna/channels] telegram: dispatch unit failed for chain=${chainKey}: ` +
                 Cause.pretty(cause),
             )
           } catch {
@@ -1017,15 +1022,15 @@ export const makeTelegramAdapter = (config: TelegramAdapterConfig): ChannelAdapt
         }),
       ),
     )
-    const prev = chatChains.get(chatId)
+    const prev = dispatchChains.get(chainKey)
     const chained =
       prev === undefined
         ? safeUnit
         : Fiber.await(prev).pipe(Effect.andThen(safeUnit))
     const fiber = Effect.runFork(chained)
-    chatChains.set(chatId, fiber)
+    dispatchChains.set(chainKey, fiber)
     fiber.addObserver(() => {
-      if (chatChains.get(chatId) === fiber) chatChains.delete(chatId)
+      if (dispatchChains.get(chainKey) === fiber) dispatchChains.delete(chainKey)
     })
   }
 
@@ -1280,8 +1285,9 @@ export const makeTelegramAdapter = (config: TelegramAdapterConfig): ChannelAdapt
     // so stop()/fiber interruption still terminates the poll loop.
     const processOneUpdate = (update: TelegramUpdate): Effect.Effect<void, never> =>
       Effect.gen(function* () {
-            // Inline-button taps (tap-to-stop). Handled OUTSIDE the per-chat
-            // FIFO chain (dispatchChained/chatChains) deliberately: a stop
+            // Inline-button taps (tap-to-stop). Handled OUTSIDE the
+            // per-thread FIFO chain (dispatchChained/dispatchChains)
+            // deliberately: a stop
             // must reach ChatService.interrupt immediately, never queued
             // behind the very turn it exists to interrupt.
             if (update.callback_query !== undefined) {
@@ -1440,7 +1446,7 @@ export const makeTelegramAdapter = (config: TelegramAdapterConfig): ChannelAdapt
 
             if (media !== null) {
               // Fork the whole media unit of work (download → reply-or-dispatch)
-              // off the poll fiber, onto the same per-chat FIFO chain as the
+              // off the poll fiber, onto the same per-thread FIFO chain as the
               // handler dispatch below. Inline it would serialize up-to-60s
               // downloads in front of getUpdates — one slow CDN or an
               // allowlisted spammer would starve EVERY chat's inbound,
@@ -1486,9 +1492,10 @@ export const makeTelegramAdapter = (config: TelegramAdapterConfig): ChannelAdapt
                   yield* messageHandler({ ...mediaMsg, attachments: [outcome.attachment] })
                 }
               })
-              // Chained per chat: a follow-up text in the same chat queues
-              // behind this download instead of racing past it.
-              dispatchChained(mediaMsg.channelId, mediaUnit)
+              // Chained per threading key: a follow-up text in the same
+              // thread (same forum topic) queues behind this download
+              // instead of racing past it; other topics stay concurrent.
+              dispatchChained(mediaMsg.threadingKey ?? mediaMsg.channelId, mediaUnit)
               return
             }
 
@@ -1508,14 +1515,18 @@ export const makeTelegramAdapter = (config: TelegramAdapterConfig): ChannelAdapt
             }
 
             if (messageHandler !== null) {
-              // Per-chat FIFO dispatch (fire-and-forget relative to the poll
-              // loop): the installed handler is a pure Effect<void> closure
-              // over all service dependencies. Same-chat messages run in
-              // arrival order behind any in-flight media download; a chat with
-              // no in-flight work dispatches immediately, and different chats
-              // never wait on each other.
+              // Per-thread FIFO dispatch (fire-and-forget relative to the
+              // poll loop): the installed handler is a pure Effect<void>
+              // closure over all service dependencies. Same-thread messages
+              // run in arrival order behind any in-flight media download; a
+              // thread with no in-flight work dispatches immediately, and
+              // different threads (incl. forum topics in one chat) never
+              // wait on each other.
               const handlerMsg = msg
-              dispatchChained(handlerMsg.channelId, messageHandler(handlerMsg))
+              dispatchChained(
+                handlerMsg.threadingKey ?? handlerMsg.channelId,
+                messageHandler(handlerMsg),
+              )
             }
       }).pipe(
         Effect.catchCause((cause) =>
