@@ -108,7 +108,15 @@ const FORCE_KILL_GRACE_MS = 250
  * misreported as timed out.
  */
 const DRAIN_GRACE_MS = 1000
-const SECRET_ENV_KEY = /(TOKEN|SECRET|PASSWORD|PASS|API[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL|AUTH|COOKIE|SESSION)/i
+// Credential-shaped env names never reach a spawned command: its output
+// lands in the transcript, so `env` must not be an exfiltration path. The
+// KEY/DSN/PAT alternatives are segment-boundaried ((?:^|_)KEY(?:_|$)) so
+// MONKEY and KEYBOARD_LAYOUT survive, while AWS_ACCESS_KEY_ID, OPENAI_KEY,
+// SENTRY_DSN, and GITHUB_PAT are caught; the *_URL/*_URI names are the
+// connection strings that routinely embed a password. Mirrored in
+// apps/server/src/sandbox-local-shell.ts and shell.rs is_secret_env_key.
+const SECRET_ENV_KEY =
+  /(TOKEN|SECRET|PASSWORD|PASS|API[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL|AUTH|COOKIE|SESSION|(?:^|_)KEY(?:_|$)|DATABASE_URL|REDIS_URL|MONGODB_URI|(?:^|_)DSN(?:_|$)|(?:^|_)PAT(?:_|$))/i
 
 export const makeLocalShellState = (
   options: MakeLocalShellStateOptions,

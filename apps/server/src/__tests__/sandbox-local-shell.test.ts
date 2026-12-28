@@ -354,11 +354,22 @@ describe("sandbox local shell", () => {
   it("strips secrets from the command environment", () => {
     expect(sanitizeSandboxCommandEnv({
       PATH: "/bin",
+      AWS_ACCESS_KEY_ID: "value",
+      OPENAI_KEY: "value",
+      DATABASE_URL: "value",
+      REDIS_URL: "value",
+      MONGODB_URI: "value",
+      SENTRY_DSN: "value",
+      GITHUB_PAT: "value",
+      MONKEY: "banana",
+      KEYBOARD_LAYOUT: "us",
       LUNA_UI_WS_TOKEN: "secret",
       API_KEY: "secret",
       NORMAL_VALUE: "ok",
     })).toEqual({
       PATH: "/bin",
+      MONKEY: "banana",
+      KEYBOARD_LAYOUT: "us",
       NORMAL_VALUE: "ok",
     })
   })
