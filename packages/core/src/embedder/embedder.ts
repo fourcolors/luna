@@ -59,6 +59,11 @@ export const DEFAULT_MEMORY_EMBEDDING_FORMAT = "memory-note-v1"
 
 export function makeStubEmbedder(opts?: StubEmbedderOptions): EmbedderApi {
   const dimension = opts?.dimension ?? STUB_DEFAULT_DIM
+  if (!Number.isInteger(dimension) || dimension <= 0) {
+    throw new RangeError(
+      `stub embedder dimension must be a positive integer, got ${dimension}`,
+    )
+  }
   return {
     provider: "stub",
     model: "stub",

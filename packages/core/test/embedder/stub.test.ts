@@ -15,6 +15,7 @@ import {
   cosineSimilarity,
   float32ToBuffer,
   bufferToFloat32,
+  makeStubEmbedder,
   makeStubEmbedderLayer,
 } from "../../src/embedder/index.js"
 
@@ -74,6 +75,12 @@ describe("StubEmbedder", () => {
       ),
     )
     expect(v.length).toBe(16)
+  })
+
+  it("rejects a non-positive-integer dimension at construction", () => {
+    for (const dimension of [0, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => makeStubEmbedder({ dimension })).toThrow(/dimension/)
+    }
   })
 
   it("Float32 ↔ BLOB round-trip preserves bytes", async () => {
