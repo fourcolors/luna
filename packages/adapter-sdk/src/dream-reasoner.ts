@@ -32,6 +32,8 @@ import {
   deriveBeliefId,
   makeBeliefRecord,
   isActiveBelief,
+  BELIEF_KIND,
+  readBelief,
   AccountBroker,
   DEFAULT_DISTILL_OPTIONS,
   DREAM_PROMPT_TOKEN_BUDGET,
@@ -609,7 +611,8 @@ function parseRawOps(text: string): Effect.Effect<ReadonlyArray<RawOp>, DreamErr
  * `MEMORY id namespace kind` with no status field, so the model never sees
  * that the belief is already validated. New, proposed, and retired targets
  * keep the fresh proposed record (a re-derived retired belief is a
- * legitimate revival).
+ * legitimate revival), but with the existing validationHistory and evidence
+ * carried forward so a rejected claim is not re-surveyed as never-asked.
  *
  * Pure, exported for tests.
  */
@@ -617,7 +620,37 @@ export function resolveBeliefCandidateAfter(
   existing: MemoryRecord | null,
   candidate: MemoryRecord,
 ): MemoryRecord {
-  return existing !== null && isActiveBelief(existing) ? existing : candidate
+  if (existing === null) return candidate
+  if (isActiveBelief(existing)) return existing
+  if (existing.kind !== BELIEF_KIND) return candidate
+  // Revival/refresh of a non-active belief: the fresh candidate carries an
+  // empty validationHistory, but that history is the operator's track record
+  // for this exact claim. Wiping it makes a rejected belief look never-asked
+  // (the survey only selects empty-history beliefs), so the identical claim
+  // gets re-surveyed. Carry the history and prior evidence forward; the
+  // candidate's new evidence is appended without duplicates.
+  const prev = readBelief(existing)
+  const cand = readBelief(candidate)
+  const history = Array.isArray(prev.validationHistory)
+    ? prev.validationHistory
+    : []
+  const prevEvidence = Array.isArray(prev.evidence)
+    ? prev.evidence.filter((e): e is string => typeof e === "string")
+    : []
+  const evidence = [
+    ...prevEvidence,
+    ...cand.evidence.filter((e) => !prevEvidence.includes(e)),
+  ]
+  if (history.length === 0 && evidence.length === cand.evidence.length) {
+    return candidate
+  }
+  return {
+    ...candidate,
+    content: { ...cand, evidence, validationHistory: history },
+    ...(candidate.provenance !== undefined
+      ? { provenance: { ...candidate.provenance, messageIds: evidence } }
+      : {}),
+  }
 }
 
 function materializeOp(
