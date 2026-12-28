@@ -24,6 +24,13 @@ export interface TokenResponse {
   readonly refreshToken?: string
   /** Seconds until the access token expires (provider-reported). */
   readonly expiresInSec: number
+  /**
+   * Scopes the provider actually granted (RFC 6749 §5.1 `scope`).
+   * Undefined when the provider omitted it, which per spec means the
+   * grant equals the request; an empty array means granted nothing.
+   * Granular consent (e.g. Google) can grant a subset of the request.
+   */
+  readonly grantedScopes?: ReadonlyArray<string>
 }
 
 export interface AuthorizeUrlInput {
@@ -102,6 +109,7 @@ const parseTokens = (
     access_token?: unknown
     refresh_token?: unknown
     expires_in?: unknown
+    scope?: unknown
   }
   if (typeof o?.access_token !== "string" || o.access_token.length === 0) {
     return Effect.fail(
@@ -114,6 +122,9 @@ const parseTokens = (
       ? { refreshToken: o.refresh_token }
       : {}),
     expiresInSec: typeof o.expires_in === "number" ? o.expires_in : 3600,
+    ...(typeof o.scope === "string"
+      ? { grantedScopes: o.scope.split(/\s+/).filter((s) => s.length > 0) }
+      : {}),
   })
 }
 

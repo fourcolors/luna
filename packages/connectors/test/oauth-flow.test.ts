@@ -44,7 +44,7 @@ const oauthDef: ConnectorDefinition = {
 }
 
 /** Mock provider: records every POST; one valid code; refresh counter. */
-const makeProvider = () => {
+const makeProvider = (opts?: { grantedScope?: string }) => {
   const calls: Array<{ url: string; form: Record<string, string> }> = []
   let refreshCount = 0
   let refreshRevoked = false
@@ -65,6 +65,7 @@ const makeProvider = () => {
           access_token: "access-1",
           refresh_token: "refresh-1",
           expires_in: 3600,
+          ...(opts?.grantedScope !== undefined ? { scope: opts.grantedScope } : {}),
         }),
       }
     }
@@ -104,8 +105,8 @@ const makeTestClock = () => {
   }
 }
 
-const makeRig = () => {
-  const provider = makeProvider()
+const makeRig = (opts?: { grantedScope?: string }) => {
+  const provider = makeProvider(opts)
   const clock = makeTestClock()
   // The secret sink: stores under the var name, returns the env: ref —
   // and the SecretProvider stub resolves from the same map (mirrors the
@@ -433,6 +434,30 @@ describe("client-brokered OAuth flow (mock provider e2e)", () => {
         const instance = yield* svc.completeAuth({ pendingId: begun.pendingId, code: "good-code", state })
         expect(instance.secretRef).toBe("env:LUNA_CONNECTOR_FAKE_GOOGLE_REFRESH_TOKEN")
         expect(Object.keys(svc.mountSnapshotSync())).toEqual(["fake_google"])
+      }).pipe(Effect.provide(rig.layer)),
+    )
+  })
+
+  it("completeAuth records the provider-granted scopes, not the requested ones", async () => {
+    // Granular consent: asked for mail+files, provider granted mail only
+    // (plus an unrequested extra, which must not be recorded either).
+    const rig = makeRig({ grantedScope: "fake.mail fake.extra" })
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const svc = yield* ConnectorService
+        const begun = yield* svc.beginAuth({
+          definitionId: "fake-google",
+          label: "partial",
+          loopbackPort: 51005,
+          capabilityIds: ["mail", "files"],
+        })
+        const state = new URL(begun.authUrl).searchParams.get("state")!
+        const instance = yield* svc.completeAuth({
+          pendingId: begun.pendingId,
+          code: "good-code",
+          state,
+        })
+        expect(instance.grantedScopes).toEqual(["fake.mail"])
       }).pipe(Effect.provide(rig.layer)),
     )
   })
