@@ -2508,7 +2508,19 @@ export const startUIWebSocketServer = (
                   }
                   case "list-threads": {
                     if (chat === null) return
-                    const threads = yield* chat.listThreads(frame.limit ?? 50, frame.status)
+                    // Clamp to a sane positive bound, mirroring
+                    // workflow-runs-request below: the limit reaches the
+                    // SessionStore SQL verbatim, where LIMIT -1 means
+                    // "unlimited" (every session row + title derivation in
+                    // one frame) and a fractional/non-finite limit throws
+                    // a datatype-mismatch defect with no thread-list reply.
+                    const limit =
+                      typeof frame.limit === "number" &&
+                      Number.isInteger(frame.limit) &&
+                      frame.limit > 0
+                        ? Math.min(frame.limit, 200)
+                        : 50
+                    const threads = yield* chat.listThreads(limit, frame.status)
                     send(ws, { type: "thread-list", threads })
                     // Cache model for each thread so smart bar can show the model.
                     for (const t of threads) {
