@@ -535,6 +535,30 @@ export const ConnectorServiceLayer = (
           const capabilityIds =
             input.capabilityIds ??
             definition.capabilities.filter((c) => c.defaultGranted).map((c) => c.id)
+          // scopesForCapabilities silently drops unknown ids, so an empty
+          // or all-unknown selection would build an authorize URL with
+          // scope="" (a provider dead-end minutes later), and a mixed
+          // selection would silently narrow the grant. Reject up front,
+          // naming the unknown ids so the caller can correct them.
+          const knownIds = new Set(definition.capabilities.map((c) => c.id))
+          const unknownIds = capabilityIds.filter((id) => !knownIds.has(id))
+          if (unknownIds.length > 0) {
+            return yield* Effect.fail(
+              new ConnectorError({
+                op: "beginAuth",
+                message: `unknown capabilities for "${definition.id}": ${unknownIds.join(", ")}`,
+              }),
+            )
+          }
+          const scopes = scopesForCapabilities(definition, capabilityIds)
+          if (scopes.length === 0) {
+            return yield* Effect.fail(
+              new ConnectorError({
+                op: "beginAuth",
+                message: `no capabilities selected for "${definition.id}" — pick at least one`,
+              }),
+            )
+          }
           const verifier = generateVerifier()
           const state = generateState()
           // RFC 8252 §7.3: the redirect lands on the CLIENT's loopback —
@@ -546,7 +570,7 @@ export const ConnectorServiceLayer = (
               authorizationEndpoint: auth.authorizationEndpoint,
               clientId,
               redirectUri,
-              scopes: scopesForCapabilities(definition, capabilityIds),
+              scopes,
               state,
               verifier,
               ...(auth.extraAuthParams !== undefined

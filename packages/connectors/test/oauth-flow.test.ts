@@ -485,6 +485,35 @@ describe("client-brokered OAuth flow (mock provider e2e)", () => {
     )
   })
 
+  it("beginAuth rejects empty or unknown capability selections instead of scope=\"\"", async () => {
+    const rig = makeRig()
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const svc = yield* ConnectorService
+        for (const capabilityIds of [[], ["nope"], ["mail", "nope"]]) {
+          const err = yield* svc
+            .beginAuth({
+              definitionId: "fake-google",
+              label: "x",
+              loopbackPort: 50004,
+              capabilityIds,
+            })
+            .pipe(Effect.flip)
+          expect(err).toBeInstanceOf(ConnectorError)
+        }
+        const unknown = yield* svc
+          .beginAuth({
+            definitionId: "fake-google",
+            label: "x",
+            loopbackPort: 50004,
+            capabilityIds: ["mail", "nope"],
+          })
+          .pipe(Effect.flip)
+        expect(unknown.message).toContain("nope")
+      }).pipe(Effect.provide(rig.layer)),
+    )
+  })
+
   it("beginAuth without the per-operator client id is operator-actionable", async () => {
     const provider = makeProvider()
     const layer = ConnectorServiceLayer({
