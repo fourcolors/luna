@@ -89,10 +89,31 @@ export function backfillHnswRows(db: MinimalDb, dimension: number): void {
 }
 
 /**
- * Returns `true` when a backfill was performed, `false` when the graph
- * already held every source row at `dimension`. A probe error is treated
- * as empty (best-effort recovery — if the backfill INSERT also throws,
- * the caller's try/catch takes over).
+ * Every rowid the graph holds, recalled exhaustively. `probeHnswRowids`
+ * with `k = expected` caps the result at the source count, which cannot
+ * distinguish a complete graph from one holding ghost rowids (see
+ * `backfillHnswIfEmpty`). Start one past the source count and double
+ * until the recall comes back short of `k`, which proves `k` covered
+ * the whole graph.
+ */
+function probeAllHnswRowids(
+  db: MinimalDb,
+  dimension: number,
+  expected: number,
+): ReadonlyArray<number> {
+  let k = expected + 1
+  for (;;) {
+    const hits = probeHnswRowids(db, dimension, k)
+    if (hits.length < k) return hits
+    k *= 2
+  }
+}
+
+/**
+ * Returns `true` when a backfill/repair was performed, `false` when the
+ * graph already held exactly the source rowids at `dimension`. A probe
+ * error is treated as empty (best-effort recovery — if the backfill
+ * INSERT also throws, the caller's try/catch takes over).
  *
  * Completeness, not just emptiness: a partially populated graph must be
  * topped up, not served as complete. Partial graphs are reachable on a
@@ -100,47 +121,66 @@ export function backfillHnswRows(db: MinimalDb, dimension: number): void {
  * scope-less rows before HNSW setup, each UPDATE fires the sync trigger,
  * and the empty graph ends up seeded with just that subset. A `k=1`
  * emptiness probe then saw a non-empty graph and skipped the rebuild,
- * so vec search silently missed every other row. The exhaustive probe
- * (`k = expected`, see probeHnswPopulation) costs one full recall on
- * opens that were not already proven populated; only the missing
- * rowids are inserted, so a partial graph is repaired in place.
+ * so vec search silently missed every other row.
+ *
+ * Rowid set, not just population: vectorlite graph mutations are not
+ * transactional, so a put() DELETE+INSERT followed by a ROLLBACK (e.g.
+ * COMMIT fails) restores `memory_vectors` but leaves a ghost rowid in
+ * the graph and drops the real one — same count, wrong set. A count
+ * probe called that graph complete and vec search silently missed the
+ * real row, self-perpetuating across opens. Compare the recalled
+ * rowids against the source rowids instead: delete ghosts, insert the
+ * missing. The exhaustive probe costs one full recall on opens that
+ * were not already proven populated; only the divergent rowids are
+ * touched, so a healthy graph is verified, not rebuilt.
  */
 export function backfillHnswIfEmpty(db: MinimalDb, dimension: number): boolean {
-  const expected = (
+  const sourceIds = (
     db
       .query(
-        `SELECT count(*) AS c FROM memory_vectors WHERE dimension = ${dimension}`,
+        `SELECT rowid FROM memory_vectors WHERE dimension = ${dimension}`,
       )
-      .get() as { c: number }
-  ).c
+      .all() as Array<{ rowid: number }>
+  ).map((row) => row.rowid)
+  const expected = sourceIds.length
   if (expected === 0) return false
   let present: ReadonlyArray<number>
   try {
-    present = probeHnswRowids(db, dimension, expected)
+    present = probeAllHnswRowids(db, dimension, expected)
   } catch {
     // Probe failed (e.g. extension half-loaded). Treat as empty and attempt
     // the backfill; if that also throws, the caller's try/catch handles it.
     present = []
   }
-  if (present.length >= expected) return false
   if (present.length === 0) {
     backfillHnswRows(db, dimension)
     return true
   }
   const presentSet = new Set(present)
-  const source = db
-    .query(
-      `SELECT rowid, embedding FROM memory_vectors
-        WHERE dimension = ${dimension}`,
-    )
-    .all() as Array<{ rowid: number; embedding: Uint8Array }>
+  const sourceSet = new Set(sourceIds)
+  const ghosts = present.filter((rowid) => !sourceSet.has(rowid))
+  const missing = sourceIds.filter((rowid) => !presentSet.has(rowid))
+  if (ghosts.length === 0 && missing.length === 0) return false
   // MinimalDb stays read-shaped for its other callers; the real
   // bun:sqlite statement behind query() also carries run().
-  const insert = db.query(
-    `INSERT INTO memory_vectors_hnsw(rowid, embedding) VALUES (?, ?)`,
+  const remove = db.query(
+    `DELETE FROM memory_vectors_hnsw WHERE rowid = ?`,
   ) as unknown as { readonly run: (...p: unknown[]) => unknown }
-  for (const row of source) {
-    if (!presentSet.has(row.rowid)) insert.run(row.rowid, row.embedding)
+  for (const rowid of ghosts) remove.run(rowid)
+  if (missing.length > 0) {
+    const source = db
+      .query(
+        `SELECT rowid, embedding FROM memory_vectors
+          WHERE dimension = ${dimension}`,
+      )
+      .all() as Array<{ rowid: number; embedding: Uint8Array }>
+    const insert = db.query(
+      `INSERT INTO memory_vectors_hnsw(rowid, embedding) VALUES (?, ?)`,
+    ) as unknown as { readonly run: (...p: unknown[]) => unknown }
+    const missingSet = new Set(missing)
+    for (const row of source) {
+      if (missingSet.has(row.rowid)) insert.run(row.rowid, row.embedding)
+    }
   }
   return true
 }

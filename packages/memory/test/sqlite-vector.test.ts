@@ -1161,6 +1161,80 @@ describe.skipIf(!hasBunSqlite)("SqliteVectorBackend (bun:sqlite + Stub embedder)
     }
   })
 
+  it("backfillHnswIfEmpty repairs an equal-count ghost rowid substitution", async () => {
+    // Regression: completeness was judged by population count only.
+    // Vectorlite graph mutations are not transactional, so a rolled-back
+    // DELETE+INSERT can leave a ghost rowid in the graph while a real
+    // rowid drops out, count unchanged. The count probe called that
+    // graph complete, so vec search silently missed the real row.
+    const initMod = await import("../src/backends/vectorlite-init.js")
+    const probe = initMod.initVectorlite()
+    if (!probe.ok) {
+      // eslint-disable-next-line no-console
+      console.log(`[hnsw-ghost] skipping — vectorlite unavailable: ${probe.reason}`)
+      return
+    }
+    const { backfillHnswIfEmpty } = await import(
+      "../src/backends/hnsw-backfill.js"
+    )
+    const bunSqlite = (await import("bun:sqlite" as string)) as {
+      Database: new (p: string) => {
+        run: (sql: string) => void
+        query: (sql: string) => {
+          get: (...p: unknown[]) => unknown
+          all: (...p: unknown[]) => unknown[]
+          run: (...p: unknown[]) => { changes: number }
+        }
+        loadExtension: (p: string) => void
+        close: () => void
+      }
+    }
+    const direct = new bunSqlite.Database(":memory:")
+    try {
+      direct.loadExtension(probe.path)
+      direct.run(
+        `CREATE TABLE memory_vectors
+           (id TEXT, namespace TEXT, embedding BLOB, dimension INTEGER,
+            text TEXT, ts INTEGER)`,
+      )
+      direct.run(
+        `CREATE VIRTUAL TABLE memory_vectors_hnsw
+           USING vectorlite(embedding float32[4], hnsw(max_elements=100))`,
+      )
+      const emb = (xs: number[]) => Buffer.from(new Float32Array(xs).buffer)
+      const insertSource = direct.query(
+        `INSERT INTO memory_vectors (rowid, id, namespace, embedding, dimension, text, ts)
+         VALUES (?, ?, 'ns', ?, 4, 'text', 0)`,
+      )
+      insertSource.run(1, "a", emb([1, 0, 0, 0]))
+      insertSource.run(2, "b", emb([0, 1, 0, 0]))
+      const insertGraph = direct.query(
+        `INSERT INTO memory_vectors_hnsw (rowid, embedding) VALUES (?, ?)`,
+      )
+      // Graph holds rowid 2 plus ghost rowid 3 (a's embedding): same
+      // population as the source, wrong rowid set.
+      insertGraph.run(2, emb([0, 1, 0, 0]))
+      insertGraph.run(3, emb([1, 0, 0, 0]))
+
+      expect(backfillHnswIfEmpty(direct, 4)).toBe(true)
+      const graphRowids = (
+        direct
+          .query(
+            `SELECT rowid FROM memory_vectors_hnsw
+              WHERE knn_search(embedding, knn_param(?, ?))`,
+          )
+          .all(emb([1, 0, 0, 0]), 10) as Array<{ rowid: number }>
+      )
+        .map((r) => r.rowid)
+        .sort((x, y) => x - y)
+      expect(graphRowids).toEqual([1, 2])
+      // A graph that now matches the source needs no further repair.
+      expect(backfillHnswIfEmpty(direct, 4)).toBe(false)
+    } finally {
+      direct.close()
+    }
+  })
+
   it("HNSW-era reopen with a failing per-connection extension load still boots (naive fallback)", async () => {
     // vlInit.ok can be true while the per-connection loadExtension() throws
     // (e.g. Homebrew sqlite ABI skew vs the vectorlite prebuilt on macOS).
