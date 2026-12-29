@@ -753,12 +753,23 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
         const selectAllStmt = db.query(
           `SELECT * FROM memory_keyed ORDER BY updated_at DESC`,
         )
+        // Superseded predicate: exclude superseded rows BEFORE ranking
+        // truncates to topK, unless the caller opts in (bound flag 1).
+        // Post-rank filtering starved search: near-duplicate revisions
+        // cluster at the top, so more revisions than topK ranked the live
+        // record out entirely. superseded_by lives on memory_keyed, hence
+        // the EXISTS probe by id (PK lookup per candidate row).
+        const LIVE_WHERE = (alias: string) =>
+          `(? = 1 OR NOT EXISTS (SELECT 1 FROM memory_keyed k
+              WHERE k.id = ${alias}.id AND k.superseded_by IS NOT NULL))`
         const selectVecAllStmt = db.query(
-          `SELECT id, namespace, embedding, dimension, text FROM memory_vectors`,
+          `SELECT id, namespace, embedding, dimension, text
+             FROM memory_vectors v WHERE ${LIVE_WHERE("v")}`,
         )
         const selectVecByNsStmt = db.query(
           `SELECT id, namespace, embedding, dimension, text
-             FROM memory_vectors WHERE namespace = ?`,
+             FROM memory_vectors v
+            WHERE v.namespace = ? AND ${LIVE_WHERE("v")}`,
         )
         // Scope predicate (Fix 4): filter by visibility BEFORE ranking so
         // out-of-scope rows can't starve the top-K. Mirrors
@@ -768,12 +779,13 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
         const selectVecByNsScopeStmt = db.query(
           `SELECT id, namespace, embedding, dimension, text
              FROM memory_vectors v
-            WHERE v.namespace = ? AND ${SCOPE_WHERE("v")}`,
+            WHERE v.namespace = ? AND ${SCOPE_WHERE("v")}
+              AND ${LIVE_WHERE("v")}`,
         )
         const selectVecAllScopeStmt = db.query(
           `SELECT id, namespace, embedding, dimension, text
              FROM memory_vectors v
-            WHERE ${SCOPE_WHERE("v")}`,
+            WHERE ${SCOPE_WHERE("v")} AND ${LIVE_WHERE("v")}`,
         )
         // FTS5 hybrid: BM25-ranked candidates from memory_fts joined back to
         // memory_vectors for namespace filter + id resolution. The FTS table
@@ -784,6 +796,7 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
              JOIN memory_fts f ON f.rowid = v.rowid
             WHERE memory_fts MATCH ?
               AND v.namespace = ?
+              AND ${LIVE_WHERE("v")}
             ORDER BY bm25(memory_fts)
             LIMIT ?`,
         )
@@ -792,6 +805,7 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
              FROM memory_vectors v
              JOIN memory_fts f ON f.rowid = v.rowid
             WHERE memory_fts MATCH ?
+              AND ${LIVE_WHERE("v")}
             ORDER BY bm25(memory_fts)
             LIMIT ?`,
         )
@@ -802,6 +816,7 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
             WHERE memory_fts MATCH ?
               AND v.namespace = ?
               AND ${SCOPE_WHERE("v")}
+              AND ${LIVE_WHERE("v")}
             ORDER BY bm25(memory_fts)
             LIMIT ?`,
         )
@@ -811,6 +826,7 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
              JOIN memory_fts f ON f.rowid = v.rowid
             WHERE memory_fts MATCH ?
               AND ${SCOPE_WHERE("v")}
+              AND ${LIVE_WHERE("v")}
             ORDER BY bm25(memory_fts)
             LIMIT ?`,
         )
@@ -823,14 +839,20 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
         // growing K once every in-filter row has been found.
         const countVecStmt = db.query(`SELECT COUNT(*) AS n FROM memory_vectors`)
         const countVecByNsStmt = db.query(
-          `SELECT COUNT(*) AS n FROM memory_vectors WHERE namespace = ?`,
+          `SELECT COUNT(*) AS n FROM memory_vectors v
+            WHERE v.namespace = ? AND ${LIVE_WHERE("v")}`,
         )
         const countVecByNsScopeStmt = db.query(
           `SELECT COUNT(*) AS n FROM memory_vectors v
-            WHERE v.namespace = ? AND ${SCOPE_WHERE("v")}`,
+            WHERE v.namespace = ? AND ${SCOPE_WHERE("v")}
+              AND ${LIVE_WHERE("v")}`,
         )
         const countVecAllScopeStmt = db.query(
-          `SELECT COUNT(*) AS n FROM memory_vectors v WHERE ${SCOPE_WHERE("v")}`,
+          `SELECT COUNT(*) AS n FROM memory_vectors v
+            WHERE ${SCOPE_WHERE("v")} AND ${LIVE_WHERE("v")}`,
+        )
+        const countVecLiveStmt = db.query(
+          `SELECT COUNT(*) AS n FROM memory_vectors v WHERE ${LIVE_WHERE("v")}`,
         )
         // At or below this many in-filter rows, an exact in-process cosine
         // scan of just those rows is cheaper than an HNSW pass with a large
@@ -848,7 +870,8 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
                  FROM memory_vectors_hnsw h
                  JOIN memory_vectors v ON v.rowid = h.rowid
                 WHERE knn_search(h.embedding, knn_param(?, ?))
-                  AND v.namespace = ?`,
+                  AND v.namespace = ?
+                  AND ${LIVE_WHERE("v")}`,
             )
           : null
         const hnswAllStmt = hnswEnabled
@@ -856,7 +879,8 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
               `SELECT v.id AS id, h.distance AS distance
                  FROM memory_vectors_hnsw h
                  JOIN memory_vectors v ON v.rowid = h.rowid
-                WHERE knn_search(h.embedding, knn_param(?, ?))`,
+                WHERE knn_search(h.embedding, knn_param(?, ?))
+                  AND ${LIVE_WHERE("v")}`,
             )
           : null
         // Scoped HNSW variants: the scope predicate applies on the JOIN side
@@ -870,7 +894,8 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
                  JOIN memory_vectors v ON v.rowid = h.rowid
                 WHERE knn_search(h.embedding, knn_param(?, ?))
                   AND v.namespace = ?
-                  AND ${SCOPE_WHERE("v")}`,
+                  AND ${SCOPE_WHERE("v")}
+                  AND ${LIVE_WHERE("v")}`,
             )
           : null
         const hnswAllScopeStmt = hnswEnabled
@@ -879,7 +904,8 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
                  FROM memory_vectors_hnsw h
                  JOIN memory_vectors v ON v.rowid = h.rowid
                 WHERE knn_search(h.embedding, knn_param(?, ?))
-                  AND ${SCOPE_WHERE("v")}`,
+                  AND ${SCOPE_WHERE("v")}
+                  AND ${LIVE_WHERE("v")}`,
             )
           : null
 
@@ -1137,8 +1163,10 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
           queryVec: Float32Array,
           namespace: string | undefined,
           limit: number,
-          scope?: MemoryScopeQuery,
+          scope: MemoryScopeQuery | undefined,
+          includeSuperseded: boolean,
         ): { id: string; score: number }[] => {
+          const liveFlag = includeSuperseded ? 1 : 0
           // Fast path: Vectorlite HNSW. The namespace/scope filters are
           // applied on the JOIN to memory_vectors. We over-fetch when a
           // namespace or scope is supplied (HNSW returns top-K globally
@@ -1149,7 +1177,8 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
               queryVec.byteOffset,
               queryVec.byteLength,
             )
-            const filtered = namespace !== undefined || scope !== undefined
+            const filtered =
+              namespace !== undefined || scope !== undefined || !includeSuperseded
             const runHnsw = (k: number) =>
               (
                 scope !== undefined
@@ -1160,16 +1189,18 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
                         namespace,
                         scope.subjectId,
                         scope.observerId,
+                        liveFlag,
                       )
                     : hnswAllScopeStmt!.all(
                         queryBuf,
                         k,
                         scope.subjectId,
                         scope.observerId,
+                        liveFlag,
                       )
                   : namespace !== undefined
-                    ? hnswByNsStmt.all(queryBuf, k, namespace)
-                    : hnswAllStmt.all(queryBuf, k)
+                    ? hnswByNsStmt.all(queryBuf, k, namespace, liveFlag)
+                    : hnswAllStmt.all(queryBuf, k, liveFlag)
               ) as {
                 id: string
                 distance: number
@@ -1197,13 +1228,20 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
                         namespace,
                         scope.subjectId,
                         scope.observerId,
+                        liveFlag,
                       )
-                    : countVecAllScopeStmt.get(scope.subjectId, scope.observerId)
-                  : countVecByNsStmt.get(namespace!)) as { n: number }
+                    : countVecAllScopeStmt.get(
+                        scope.subjectId,
+                        scope.observerId,
+                        liveFlag,
+                      )
+                  : namespace !== undefined
+                    ? countVecByNsStmt.get(namespace, liveFlag)
+                    : countVecLiveStmt.get(liveFlag)) as { n: number }
               ).n
               if (inFilter === 0) return []
               if (inFilter <= EXACT_SCAN_MAX_ROWS) {
-                return rankNaive(queryVec, namespace, limit, scope)
+                return rankNaive(queryVec, namespace, limit, scope, includeSuperseded)
               }
               const target = Math.min(limit, inFilter)
               const total = (countVecStmt.get() as { n: number }).n
@@ -1229,7 +1267,7 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
           // Fallback: naive in-process cosine over all (or namespace/scope
           // filtered) memory_vectors rows. Hit when extension load failed or
           // runtime is non-bun.
-          return rankNaive(queryVec, namespace, limit, scope)
+          return rankNaive(queryVec, namespace, limit, scope, includeSuperseded)
         }
 
         // Exact in-process cosine ranking over the (optionally namespace/
@@ -1239,8 +1277,10 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
           queryVec: Float32Array,
           namespace: string | undefined,
           limit: number,
-          scope?: MemoryScopeQuery,
+          scope: MemoryScopeQuery | undefined,
+          includeSuperseded: boolean,
         ): { id: string; score: number }[] {
+          const liveFlag = includeSuperseded ? 1 : 0
           const vecRows = (
             scope !== undefined
               ? namespace !== undefined
@@ -1248,11 +1288,16 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
                     namespace,
                     scope.subjectId,
                     scope.observerId,
+                    liveFlag,
                   )
-                : selectVecAllScopeStmt.all(scope.subjectId, scope.observerId)
+                : selectVecAllScopeStmt.all(
+                    scope.subjectId,
+                    scope.observerId,
+                    liveFlag,
+                  )
               : namespace !== undefined
-                ? selectVecByNsStmt.all(namespace)
-                : selectVecAllStmt.all()
+                ? selectVecByNsStmt.all(namespace, liveFlag)
+                : selectVecAllStmt.all(liveFlag)
           ) as VecRow[]
           const scored: { id: string; score: number }[] = []
           for (const vr of vecRows) {
@@ -1276,9 +1321,11 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
           match: string,
           namespace: string | undefined,
           limit: number,
-          scope?: MemoryScopeQuery,
+          scope: MemoryScopeQuery | undefined,
+          includeSuperseded: boolean,
         ): string[] => {
           if (match.length === 0) return []
+          const liveFlag = includeSuperseded ? 1 : 0
           const rows = (
             scope !== undefined
               ? namespace !== undefined
@@ -1287,17 +1334,19 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
                     namespace,
                     scope.subjectId,
                     scope.observerId,
+                    liveFlag,
                     limit,
                   )
                 : ftsAllScopeStmt.all(
                     match,
                     scope.subjectId,
                     scope.observerId,
+                    liveFlag,
                     limit,
                   )
               : namespace !== undefined
-                ? ftsByNsStmt.all(match, namespace, limit)
-                : ftsAllStmt.all(match, limit)
+                ? ftsByNsStmt.all(match, namespace, liveFlag, limit)
+                : ftsAllStmt.all(match, liveFlag, limit)
           ) as { id: string }[]
           return rows.map((r) => r.id)
         }
@@ -1323,7 +1372,7 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
               if (mode === "bm25") {
                 const bm25Ranked = yield* Effect.try({
                   try: () =>
-                    rankByFts(singleArmMatch(args, "terms"), args.namespace, topK, scope),
+                    rankByFts(singleArmMatch(args, "terms"), args.namespace, topK, scope, includeSuperseded),
                   catch: (cause) => asError("search.bm25", cause),
                 })
                 // Score = 1/(rank+1), 1-indexed rank from bm25() order. This
@@ -1349,7 +1398,7 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
 
               if (mode === "vec") {
                 const top = yield* Effect.try({
-                  try: () => rankByVec(queryVec, args.namespace, topK, scope),
+                  try: () => rankByVec(queryVec, args.namespace, topK, scope, includeSuperseded),
                   catch: (cause) => asError("search.scan", cause),
                 })
                 const out: { record: MemoryRecord; score: number }[] = []
@@ -1367,7 +1416,7 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
 
               const vecRanked = yield* Effect.try({
                 try: () =>
-                  rankByVec(queryVec, args.namespace, candidateLimit, scope),
+                  rankByVec(queryVec, args.namespace, candidateLimit, scope, includeSuperseded),
                 catch: (cause) => asError("search.hybrid.vec", cause),
               })
               const vecIds = vecRanked.map((e) => e.id)
@@ -1389,13 +1438,14 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
                 const [queryRanked, expansionRanked] = yield* Effect.try({
                   try: () => [
                     queryArmOn
-                      ? rankByFts(minMatchTermsMatch(queryTerms, cfg.minMatch), args.namespace, candidateLimit, scope)
+                      ? rankByFts(minMatchTermsMatch(queryTerms, cfg.minMatch), args.namespace, candidateLimit, scope, includeSuperseded)
                       : [],
                     rankByFts(
                       expansionMatch(args.expansionTerms ?? [], cfg.stopwords, queryTerms),
                       args.namespace,
                       candidateLimit,
                       scope,
+                      includeSuperseded,
                     ),
                   ] as const,
                   catch: (cause) => asError("search.hybrid.bm25", cause),
@@ -1416,6 +1466,7 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
                       args.namespace,
                       candidateLimit,
                       scope,
+                      includeSuperseded,
                     ),
                   catch: (cause) => asError("search.hybrid.bm25", cause),
                 })
@@ -1434,17 +1485,10 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
               return Stream.fromIterable(out)
             }),
           )
-          // Superseded records are stale by link, not by content: exclude
-          // them unless the caller explicitly opts in. Post-rank, because
-          // supersession is an explicit rare link, not a bulk visibility
-          // rule — no starvation concern at this cardinality.
-          return includeSuperseded
-            ? ranked
-            : ranked.pipe(
-                Stream.filter(
-                  (hit) => hit.record.supersededBy === undefined,
-                ),
-              )
+          // Superseded records are excluded inside the ranking queries
+          // (LIVE_WHERE) unless the caller opts in, so they cannot crowd
+          // live records out of the topK truncation.
+          return ranked
         }
 
         return {

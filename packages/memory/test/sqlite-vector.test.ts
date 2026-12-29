@@ -154,6 +154,71 @@ describe.skipIf(!hasBunSqlite)("SqliteVectorBackend (bun:sqlite + Stub embedder)
     }
   })
 
+  it("superseded revisions do not starve search topK in any mode", async () => {
+    // Regression: superseded rows were filtered AFTER ranking truncated
+    // to topK. Near-duplicate revisions cluster at the top, so with more
+    // revisions than topK the live record was ranked out entirely and
+    // search returned [] despite a live match.
+    const out = await run(
+      Effect.gen(function* () {
+        const b = yield* SqliteVectorBackend
+        for (let i = 0; i < 10; i++) {
+          yield* b.put({
+            ...makeRecord({
+              id: `old-${i}`,
+              namespace: "belief",
+              kind: "note",
+              content: { text: "alpha beta gamma delta" },
+            }),
+            supersededBy: "live",
+          })
+        }
+        yield* b.put(
+          makeRecord({
+            id: "live",
+            namespace: "belief",
+            kind: "note",
+            content: { text: "alpha beta gamma" },
+          }),
+        )
+        const ids = (mode: "vec" | "bm25" | "hybrid") =>
+          Stream.runCollect(
+            b.search({
+              queryText: "alpha beta gamma delta",
+              namespace: "belief",
+              topK: 5,
+              mode,
+            }),
+          ).pipe(Effect.map((hits) => Array.from(hits).map((h) => h.record.id)))
+        const unfiltered = yield* Stream.runCollect(
+          b.search({ queryText: "alpha beta gamma delta", topK: 5, mode: "vec" }),
+        )
+        const withSuperseded = yield* Stream.runCollect(
+          b.search({
+            queryText: "alpha beta gamma delta",
+            namespace: "belief",
+            topK: 5,
+            mode: "vec",
+            includeSuperseded: true,
+          }),
+        )
+        return {
+          vec: yield* ids("vec"),
+          bm25: yield* ids("bm25"),
+          hybrid: yield* ids("hybrid"),
+          unfiltered: Array.from(unfiltered).map((h) => h.record.id),
+          withSuperseded: Array.from(withSuperseded).map((h) => h.record.id),
+        }
+      }),
+    )
+    expect(out.vec).toEqual(["live"])
+    expect(out.bm25).toEqual(["live"])
+    expect(out.hybrid).toEqual(["live"])
+    expect(out.unfiltered).toEqual(["live"])
+    // Opting in still surfaces the superseded revisions.
+    expect(out.withSuperseded.some((id) => id.startsWith("old-"))).toBe(true)
+  })
+
   it("Scenario 4: put() with no content.text writes keyed-only", async () => {
     const out = await run(
       Effect.gen(function* () {
