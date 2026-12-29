@@ -497,8 +497,7 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
             // stored embedding — that's where corruption surfaces. If
             // the probe throws AND we have a sidecar, we treat it as
             // corruption: drop everything, discard the sidecar, and
-            // retry CREATE empty. `knownPopulated` stays false on this
-            // path, so the `backfillHnswIfEmpty` call below rebuilds the
+            // retry CREATE empty. the `backfillHnswIfEmpty` call below rebuilds the
             // graph from `memory_vectors` (the canonical source of truth)
             // and vectorlite re-serializes a healthy sidecar on close.
             //
@@ -542,16 +541,16 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
             // so do not "optimise" the check away.
             //
             // Only for a trusted sidecar do we run the cheap graph probe,
-            // which still catches a truncated or corrupt file. The probe
-            // doubles as the emptiness check the backfill below would
-            // otherwise re-run: when it recalls every row the graph is
-            // healthy AND populated, so `backfillHnswIfEmpty` would no-op -
-            // we set `knownPopulated` and skip its redundant probe.
+            // which still catches a truncated or corrupt file. A full
+            // population count does NOT prove the graph holds the right
+            // rowids (a rolled-back DELETE+INSERT leaves a ghost rowid at
+            // equal count), so it no longer skips the backfill below:
+            // `backfillHnswIfEmpty` compares the recalled rowid set
+            // against the source and repairs any divergence in place.
             //
             // With no sidecar file (first boot, or sidecar=null) there is
             // nothing to distrust; the unconditional backfill below covers
             // the legitimate empty case without drop/discard churn.
-            let knownPopulated = false
             if (sidecarPath !== null) {
               const discardAndRecreate = (why: string): void => {
                 warnSidecarDiscardOnce(why)
@@ -591,9 +590,7 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
                       embedder.dimension,
                       expected,
                     )
-                    if (population >= expected) {
-                      knownPopulated = true
-                    } else if (population > 0) {
+                    if (population > 0 && population < expected) {
                       discardAndRecreate(
                         `HNSW sidecar is incomplete (graph recalls ${population}/${expected} rows); discarding and rebuilding from memory_vectors`,
                       )
@@ -629,16 +626,14 @@ export class SqliteVectorBackend extends Context.Service<SqliteVectorBackend, Sq
                     VALUES (new.rowid, new.embedding);
                 END;
             `)
-            // Backfill is now (a) the one-time first-boot population
-            // and (b) the corruption/stale-snapshot recovery rebuild —
-            // both no-ops on a healthy persisted index. We skip it only
-            // when the probe above already proved the graph fully
-            // populated; every other path (sidecar=null, healthy-but-empty,
-            // post-recovery) still runs it, so the legacy memory-only and
-            // new persistent paths share the same correctness guarantee.
-            // `backfillHnswIfEmpty` also self-probes, so the skip is an
-            // optimization, not a contract.
-            if (!knownPopulated) backfillHnswIfEmpty(db, embedder.dimension)
+            // Backfill is now (a) the one-time first-boot population,
+            // (b) the corruption/stale-snapshot recovery rebuild, and
+            // (c) the rowid-set verification/repair for a trusted graph
+            // whose population count alone cannot prove it holds the
+            // right rows. It no-ops on a healthy persisted index, so
+            // every path (sidecar=null, trusted, healthy-but-empty,
+            // post-recovery) shares the same correctness guarantee.
+            backfillHnswIfEmpty(db, embedder.dimension)
 
             // Tighten sidecar permissions to 0o600 so the persisted
             // graph inherits the same owner-only access posture as
