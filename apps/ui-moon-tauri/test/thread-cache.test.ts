@@ -189,8 +189,10 @@ describe("threadCache", () => {
 
     it("degrades to false rather than throwing when ChatState is absent entirely", () => {
       const { ctx } = makeCtx({ chatState: null, chatLoop: null })
-      put(ctx, "a", [], 1)
-      expect(() => paint(ctx, "a")).not.toThrow()
+      put(ctx, "a", [{ text: "hi" }], 1)
+      // False, not a silent success: nothing was loaded, so the caller must
+      // force its blank render instead of leaving the previous thread up.
+      expect(paint(ctx, "a")).toBe(false)
     })
   })
 

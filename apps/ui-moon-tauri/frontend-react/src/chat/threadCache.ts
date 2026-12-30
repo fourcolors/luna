@@ -104,6 +104,10 @@ export function get(ctx: ThreadCacheCtx, threadId: string | null | undefined): T
 export function paint(ctx: ThreadCacheCtx, threadId: string | null | undefined): boolean {
   const entry = get(ctx, threadId)
   if (!entry) return false
+  // No ChatState means nothing can load: report false so the caller forces
+  // its blank render. Optional chaining below would otherwise no-op every
+  // step and still report success, leaving the previous thread on screen.
+  if (!ctx.chatState) return false
   try {
     ctx.chatState?.reset()
   } catch {
