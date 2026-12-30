@@ -367,6 +367,12 @@ export function createFrames(ctx: FramesCtx) {
       State.activeThreadId = target.id;
       Logger.info(`No active thread; auto-subscribing to thread "${target.id}"`);
       WebSocketEngine.send({ type: 'subscribe', threadId: target.id });
+      // Arm the snapshot watchdog for THIS subscribe, like every other
+      // subscribe path. Without it the archived-thread recovery path hangs
+      // forever if no snapshot arrives, and the stall-recovery path inherits
+      // a deadline armed before the list round-trip, so a slow list can
+      // false-stall a healthy thread. Re-arming starts a full window here.
+      WebSocketEngine.startSubscribeTimeout();
       // Reflect the now-active thread's model/effort (recorded above).
       ComposerConfig.refreshComposer();
     } else {
