@@ -90,7 +90,7 @@ export const effortsForModel = (id: string): ReadonlyArray<EffortLevel> => {
  */
 export const defaultEffortForModel = (id: string): EffortLevel | undefined => {
   const m = id.toLowerCase()
-  // Opus 5.5 is the recommended default model, and it defaults to "medium"
+  // Opus 5.6 (and 5.5 before it) is the recommended default model, and it defaults to "medium"
   // rather than "high": it is the strongest model Luna offers, so the
   // out-of-the-box level is deliberately one notch below the family default to
   // keep the default thread's cost and latency reasonable. The operator can
@@ -99,7 +99,7 @@ export const defaultEffortForModel = (id: string): EffortLevel | undefined => {
   // ORDER MATTERS: "opus-5" is a SUBSTRING of "claude-opus-5-5", so this branch
   // MUST precede the generic /opus-5/ branch below or 5.5 would silently
   // inherit "high". A test pins this exact precedence.
-  if (/opus-5-5|opus-5\.5/.test(m)) return "medium"
+  if (/opus-5-[56]|opus-5\.[56]/.test(m)) return "medium"
   // SDK: claude-fable-5, claude-opus-5, and claude-sonnet-5 all have default_effort: "high"
   if (/fable|opus-5|sonnet-5/.test(m)) return "high"
   return undefined

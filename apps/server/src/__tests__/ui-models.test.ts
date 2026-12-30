@@ -169,11 +169,12 @@ describe("buildAvailableModels", () => {
 
   it("returns the built-in base list when LUNA_UI_MODELS is absent", () => {
     const result = buildAvailableModels({})
-    // Order is: Opus 5.5 (default), Sonnet 5, Fable 5, Fable 5.1, Mythos 5,
+    // Order is: Opus 5.6 (default), Opus 5.5, Sonnet 5, Fable 5, Fable 5.1, Mythos 5,
     // Opus 5, Opus 4.8, Sonnet 4.6, Haiku 4.5. Mythos 5 and Haiku 4.5 take no
-    // effort param. Opus 5.5 is the only model defaulting to "medium".
+    // effort param. Opus 5.6 and 5.5 are the only models defaulting to "medium".
     expect(result).toEqual([
-      { id: "claude-opus-5-5",   label: "Claude Opus 5.5 — recommended default",   efforts: ALL_LEVELS_PLUS_ULTRACODE, defaultEffort: "medium" },
+      { id: "claude-opus-5-6",   label: "Claude Opus 5.6 — recommended default",   efforts: ALL_LEVELS_PLUS_ULTRACODE, defaultEffort: "medium" },
+      { id: "claude-opus-5-5",   label: "Claude Opus 5.5 — prior default",         efforts: ALL_LEVELS_PLUS_ULTRACODE, defaultEffort: "medium" },
       { id: "claude-sonnet-5",   label: "Claude Sonnet 5 — balanced",              efforts: ALL_LEVELS_PLUS_ULTRACODE, defaultEffort: "high" },
       { id: "claude-fable-5",    label: "Fable 5 (1M context, xhigh reasoning)",   efforts: ALL_LEVELS_PLUS_ULTRACODE, defaultEffort: "high" },
       { id: "claude-fable-5-1",  label: "Fable 5.1 (1M context, xhigh reasoning)", efforts: ALL_LEVELS_PLUS_ULTRACODE, defaultEffort: "high" },
@@ -191,7 +192,7 @@ describe("buildAvailableModels", () => {
     })
     // Extra is first (recommended default), base models follow.
     expect(result[0]).toEqual({ id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", efforts: [] })
-    expect(result[1]).toEqual({ id: "claude-opus-5-5", label: "Claude Opus 5.5 — recommended default", efforts: ALL_LEVELS_PLUS_ULTRACODE, defaultEffort: "medium" })
+    expect(result[1]).toEqual({ id: "claude-opus-5-6", label: "Claude Opus 5.6 — recommended default", efforts: ALL_LEVELS_PLUS_ULTRACODE, defaultEffort: "medium" })
   })
 
   it("dedupes by id — extra overrides base model of same id (keeps extra's position and label)", () => {
@@ -217,7 +218,7 @@ describe("buildAvailableModels", () => {
     const result = buildAvailableModels({ LUNA_UI_MODELS: "   " })
     // Falls back to the base list.
     expect(result.length).toBeGreaterThan(0)
-    expect(result[0]?.id).toBe("claude-opus-5-5")
+    expect(result[0]?.id).toBe("claude-opus-5-6")
   })
 
   it("preserves multiple extras in declaration order before base models", () => {
@@ -227,7 +228,7 @@ describe("buildAvailableModels", () => {
     expect(result[0]?.id).toBe("extra-a")
     expect(result[1]?.id).toBe("extra-b")
     // Base models follow after the extras.
-    expect(result[2]?.id).toBe("claude-opus-5-5")
+    expect(result[2]?.id).toBe("claude-opus-5-6")
   })
 
   it("attaches effort matrix to extras via effortsForModel", () => {
@@ -242,7 +243,7 @@ describe("buildAvailableModels", () => {
   it("advertises a defaultEffort for exactly the xhigh-reasoning Claude 5 models", () => {
     const result = buildAvailableModels({})
     // Fable 5 / Fable 5.1 / Opus 5 / Sonnet 5 carry default_effort "high".
-    // Opus 5.5 is the deliberate exception: it is the recommended default
+    // Opus 5.6 and 5.5 are the deliberate exceptions: it is the recommended default
     // model, so it starts one notch lower at "medium" to keep the default
     // thread's cost and latency reasonable. Every other base model has no
     // opinion and advertises no defaultEffort at all.
@@ -252,11 +253,19 @@ describe("buildAvailableModels", () => {
       "claude-fable-5-1",
       "claude-opus-5",
       "claude-opus-5-5",
+      "claude-opus-5-6",
       "claude-sonnet-5",
     ])
     for (const m of withDefault) {
-      expect(m.defaultEffort).toBe(m.id === "claude-opus-5-5" ? "medium" : "high")
+      expect(m.defaultEffort).toBe(m.id === "claude-opus-5-5" || m.id === "claude-opus-5-6" ? "medium" : "high")
     }
+  })
+
+  it("Opus 5.6 does not inherit Opus 5's 'high' default via substring match", () => {
+    const result = buildAvailableModels({})
+    const opus56 = result.find((m) => m.id === "claude-opus-5-6")
+    expect(opus56?.defaultEffort).toBe("medium")
+    expect(opus56?.efforts).toEqual(ALL_LEVELS_PLUS_ULTRACODE)
   })
 
   // Regression pin for a substring-precedence trap: "opus-5" is a SUBSTRING of

@@ -17,8 +17,8 @@
  * poke the DOM from transport callbacks" rule store.ts itself follows.
  *
  * Role defaults (v1):
- *   advisor      -> claude-opus-5-5   (most capable)
- *   daily-driver -> claude-opus-5-5   (recommended default)
+ *   advisor      -> claude-opus-5-6   (most capable)
+ *   daily-driver -> claude-opus-5-6   (recommended default)
  *   wake         -> claude-sonnet-5   (latest sonnet)
  *   dream        -> claude-haiku-4-5  (cheapest; latest haiku — no 5.x yet)
  *   classifier   -> claude-haiku-4-5  (cheap structured-output routing)
@@ -54,8 +54,8 @@ export const ROLE_DESCRIPTIONS: Record<Role, string> = {
 // These two tables MUST agree: the server one decides what actually runs, this
 // one decides what the settings panel shows as the role's default.
 export const DEFAULT_ROLE_MODEL: Record<Role, string> = {
-  advisor: "claude-opus-5-5",
-  "daily-driver": "claude-opus-5-5",
+  advisor: "claude-opus-5-6",
+  "daily-driver": "claude-opus-5-6",
   wake: "claude-sonnet-5",
   dream: "claude-haiku-4-5",
   classifier: "claude-haiku-4-5",
@@ -83,7 +83,8 @@ export interface ModelOption {
 }
 
 export const ANTHROPIC_MODELS: readonly ModelOption[] = [
-  { id: "claude-opus-5-5", label: "Claude Opus 5.5 — smartest" },
+  { id: "claude-opus-5-6", label: "Claude Opus 5.6 — smartest" },
+  { id: "claude-opus-5-5", label: "Claude Opus 5.5 — previous default" },
   { id: "claude-sonnet-5", label: "Claude Sonnet 5 — balanced" },
   { id: "claude-fable-5", label: "Claude Fable 5 — 1M context" },
   { id: "claude-fable-5-1", label: "Claude Fable 5.1 — 1M context" },

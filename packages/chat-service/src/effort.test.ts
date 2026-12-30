@@ -147,6 +147,7 @@ describe("defaultEffortForModel — per-model default effort", () => {
   // operator can select.
   it("defaults Opus 5.5 to 'medium', not the family's 'high'", () => {
     expect(defaultEffortForModel("claude-opus-5-5")).toBe("medium")
+    expect(defaultEffortForModel("claude-opus-5-6")).toBe("medium")
   })
 
   // PRECEDENCE PIN: "opus-5" is a SUBSTRING of "claude-opus-5-5", so the
