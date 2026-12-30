@@ -3133,6 +3133,22 @@ describe('Luna Chat Window (chat.html) - Behavioral Tests', () => {
       expect(sendSpy).toHaveBeenCalledWith({ type: 'subscribe', threadId: 'th-new' })
     })
 
+    it('thread-list auto-select arms the subscribe watchdog for its subscribe', () => {
+      // Every other subscribe path arms startSubscribeTimeout; this one did
+      // not. On the archived-thread recovery path nothing armed it at all, so
+      // a snapshot that never arrived hung forever; on the stall-recovery
+      // path the watchdog was armed before the list round-trip, so a slow
+      // list ate the subscribe's whole budget and false-stalled a healthy
+      // thread. Arming here gives the subscribe its own full window.
+      const sendSpy = spyOnSend(M()).mockImplementation(() => {})
+      const watchdog = spyOnEngine(M(), 'startSubscribeTimeout')
+      M().State.threadListAutoSelectPending = true
+      M().handleFrame({ type: 'thread-list', threads: [{ id: 'th-new' }] })
+      expect(sendSpy).toHaveBeenCalledWith({ type: 'subscribe', threadId: 'th-new' })
+      expect(watchdog).toHaveBeenCalledTimes(1)
+      expect(M().State.subscribeTimeout).not.toBeNull()
+    })
+
     it('thread-list with NO threads auto-creates one (new-thread frame)', () => {
       const sendSpy = spyOnSend(M()).mockImplementation(() => {})
       M().State.threadListAutoSelectPending = true
