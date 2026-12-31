@@ -112,17 +112,17 @@ const applyInline = (escaped: string): string => {
   // "**A****B**", where "****" is close+open of two bold segments) a triple
   // match would steal stars across segment boundaries.
   out = out.replace(
-    /(?<!\*)\*{3}(?!\*)([^*<>\n](?:[^<>\n]*?[^*<>\n])??)(?<!\*)\*{3}(?!\*)/g,
+    /(?<!\*)\*{3}(?!\*)([^\s*<>\n](?:[^<>\n]*?[^\s*<>\n])??)(?<!\*)\*{3}(?!\*)/g,
     "<b><i>$1</i></b>",
   )
   // **bold** — the lazy optional group (??) prefers the SHORTEST content,
   // so "**A****B**" pairs as two segments instead of one spanning "A****B".
-  out = out.replace(/\*\*([^*<>\n](?:[^<>\n]*?[^*<>\n])??)\*\*/g, "<b>$1</b>")
-  // *italic* — content edges must be non-whitespace, so "2 * 3 * 4" and
-  // other bare-asterisk math never italicizes.
+  out = out.replace(/\*\*([^\s*<>\n](?:[^<>\n]*?[^\s*<>\n])??)\*\*/g, "<b>$1</b>")
+  // *italic* — like bold/strike above, content edges must be
+  // non-whitespace, so "2 * 3 * 4" math never emphasizes.
   out = out.replace(/\*([^\s*<>\n](?:[^*<>\n]*?[^\s*<>\n])??)\*/g, "<i>$1</i>")
   // ~~strikethrough~~
-  out = out.replace(/~~((?:(?!~~)[^<>\n])+?)~~/g, "<s>$1</s>")
+  out = out.replace(/~~([^\s~<>\n](?:(?:(?!~~)[^<>\n])*?[^\s~<>\n])??)~~/g, "<s>$1</s>")
 
   // Restore stashed code spans and anchors. Loop until clean: a stash entry
   // can itself reference an earlier entry (String.replace never re-scans

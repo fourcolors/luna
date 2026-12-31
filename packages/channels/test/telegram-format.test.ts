@@ -75,6 +75,19 @@ describe("markdownToTelegramHtml — inline styles", () => {
     expect(markdownToTelegramHtml("2 * 3 * 4 = 24")).toBe("2 * 3 * 4 = 24")
   })
 
+  it("does not bold or strike bare markers in math / spaced text", () => {
+    // Bold/strikethrough must obey the same non-whitespace edge rule as
+    // italic: a marker followed/preceded by a space is literal text, not
+    // an emphasis opener/closer.
+    expect(markdownToTelegramHtml("2 ** 3 and 4 ** 5")).toBe("2 ** 3 and 4 ** 5")
+    expect(markdownToTelegramHtml("~~ x ~~")).toBe("~~ x ~~")
+    expect(markdownToTelegramHtml("*** spaced ***")).toBe("*** spaced ***")
+    // Real emphasis with tight edges still converts.
+    expect(markdownToTelegramHtml("**bold** ~~gone~~ ***loud***")).toBe(
+      "<b>bold</b> <s>gone</s> <b><i>loud</i></b>",
+    )
+  })
+
   it("escapes HTML-special characters in text", () => {
     expect(markdownToTelegramHtml("a < b && c > d")).toBe("a &lt; b &amp;&amp; c &gt; d")
   })
