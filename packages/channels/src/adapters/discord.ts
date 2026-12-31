@@ -712,7 +712,18 @@ export const makeRealDiscordTransport = async (
       if (channel === null || !("send" in channel) || typeof channel.send !== "function") {
         throw new Error(`channel ${channelId} is not sendable`)
       }
-      const sent = await (channel as { send: (c: string) => Promise<{ id: string }> }).send(content)
+      // allowedMentions parse:[] — Discord parses @everyone/role/user
+      // mentions in a bare-string send by default, so assistant text that
+      // merely quotes a mention would ping the guild. Luna never sends an
+      // intentional mention; suppress parsing on every outbound message.
+      const sent = await (
+        channel as {
+          send: (payload: {
+            content: string
+            allowedMentions: { parse: [] }
+          }) => Promise<{ id: string }>
+        }
+      ).send({ content, allowedMentions: { parse: [] } })
       return { id: sent.id }
     },
     sendTyping: async (channelId) => {
@@ -735,9 +746,22 @@ export const makeRealDiscordTransport = async (
       if (channel === null || !("messages" in channel)) {
         throw new Error(`channel ${channelId} has no message store`)
       }
-      const msgs = (channel as { messages: { fetch: (id: string) => Promise<{ edit: (c: string) => Promise<unknown> }> } }).messages
+      const msgs = (
+        channel as {
+          messages: {
+            fetch: (id: string) => Promise<{
+              edit: (payload: {
+                content: string
+                allowedMentions: { parse: [] }
+              }) => Promise<unknown>
+            }>
+          }
+        }
+      ).messages
       const target = await msgs.fetch(messageId)
-      await target.edit(content)
+      // Same mention suppression as send (see above): an edit must not
+      // introduce a ping the original message did not have.
+      await target.edit({ content, allowedMentions: { parse: [] } })
     },
     ackInteractionEphemeral: async (interactionId, token, content) => {
       // Interaction callback: respond-with-message, ephemeral (visible only
