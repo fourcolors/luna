@@ -143,6 +143,38 @@ describe("local shell bridge", () => {
       expect((await pending).dispatchedTo.label).toBe("stable")
     })
 
+    it("refuses an ambiguous case-variant target instead of picking a machine", async () => {
+      const bridge = createLocalShellBridge()
+      const sent: unknown[] = []
+      bridge.setCapability(cap({ label: "Mac" }), (f) => sent.push(f), CONN)
+      bridge.setCapability(
+        cap({ clientId: "cli_2", label: "mac" }),
+        (f) => sent.push(f),
+        CONN,
+      )
+
+      await expect(
+        bridge.request({
+          threadId: "thr_1",
+          command: "hostname",
+          timeoutMs: 10,
+          target: "MAC",
+        }),
+      ).rejects.toThrow(/ambiguous/)
+      expect(sent).toHaveLength(0)
+
+      // An exact label still names one machine unambiguously.
+      const pending = bridge.request({
+        threadId: "thr_1",
+        command: "hostname",
+        timeoutMs: 2_000,
+        target: "mac",
+      })
+      expect(sent).toHaveLength(1)
+      bridge.acceptResult(result(sentRequestId(sent), "cli_2"), "cli_2")
+      expect((await pending).dispatchedTo.label).toBe("mac")
+    })
+
     it("refuses to guess when more than one target is attached", async () => {
       const bridge = createLocalShellBridge()
       const sent: unknown[] = []
