@@ -354,9 +354,23 @@ export const createLocalShellBridge = (): LocalShellBridge => {
 
     if (input.target !== undefined) {
       const want = input.target.trim().toLowerCase()
-      const hit = targets.find(
+      const matches = targets.filter(
         (c) => c.capability.label.toLowerCase() === want,
       )
+      // Labels dedupe case-sensitively, so "Mac" and "mac" are two machines.
+      // A case-insensitive target matching both must not silently pick the
+      // first: that runs the command on a machine the caller did not name.
+      // An exact label still wins, since it names one machine unambiguously.
+      const hit =
+        matches.length > 1
+          ? matches.find((c) => c.capability.label === input.target?.trim())
+          : matches[0]
+      if (matches.length > 1 && hit === undefined) {
+        const names = matches.map((c) => c.capability.label).join(", ")
+        throw new Error(
+          `local shell target "${input.target}" is ambiguous for ${input.threadId}: it matches ${names}; pass the exact label`,
+        )
+      }
       if (hit === undefined) {
         const names =
           targets.map((c) => c.capability.label).join(", ") || "(none)"
