@@ -244,6 +244,21 @@ describe("executeLocalCommand", () => {
     expect(existsSync(deniedPath)).toBe(false)
   })
 
+  it("returns a denied result when approval itself fails", async () => {
+    const approve = vi.fn(async () => {
+      throw new Error("prompt crashed")
+    })
+    const result = await executeLocalCommand({
+      ...baseCommandOptions(cwd),
+      approve,
+    })
+    expect(result.approved).toBe(false)
+    expect(result.exitCode).toBeNull()
+    expect(result.stdout).toBe("")
+    expect(result.stderr).toContain("prompt crashed")
+    expect(result.timedOut).toBe(false)
+  })
+
   it("captures stdout for successful commands", async () => {
     const result = await executeLocalCommand({
       ...baseCommandOptions(cwd),

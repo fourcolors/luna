@@ -294,10 +294,26 @@ export const executeLocalCommand = async (
         cleanupApprovalAbort = () => signal.removeEventListener("abort", onAbort)
         signal.addEventListener("abort", onAbort, { once: true })
       })
-  const approvedOrAborted = await (abortPromise === null
-    ? options.approve(request.command)
-    : Promise.race([options.approve(request.command), abortPromise]))
-  cleanupApprovalAbort()
+  let approvedOrAborted: boolean | "aborted"
+  try {
+    approvedOrAborted = await (abortPromise === null
+      ? options.approve(request.command)
+      : Promise.race([options.approve(request.command), abortPromise]))
+  } catch (e) {
+    // A failed approval prompt must still answer the request: an uncaught
+    // rejection here produces no result frame, so the bridge hangs until
+    // its timeout even though nothing ran. Deny, with the reason attached.
+    return {
+      ...baseResult(),
+      approved: false,
+      exitCode: null,
+      stdout: "",
+      stderr: `approval failed: ${e instanceof Error ? e.message : String(e)}`,
+      timedOut: false,
+    }
+  } finally {
+    cleanupApprovalAbort()
+  }
   if (approvedOrAborted === "aborted") {
     return abortedResult(false)
   }
